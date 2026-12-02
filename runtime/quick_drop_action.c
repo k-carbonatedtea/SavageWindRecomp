@@ -8,6 +8,7 @@
 #include "settings.h"
 #include "quick_drop_action.h"
 #include "quick_replace.h"
+#include "actor_catalog.h"
 
 extern uint64_t input_buttons_now(void);
 extern void input_consume_buttons(uint64_t);
@@ -122,7 +123,9 @@ static bool drop_item_valid(uint64_t item, int type, int value, const char *name
 
 static bool drop_reject(const char *reason) { drop_reason = reason; return false; }
 
-static bool drop_allowed(Cpu *scratch, uint64_t item, int type, int value, const char *name, bool equipped) {
+enum { DROP_TO_WORLD, DROP_FROM_INVENTORY };
+
+static bool drop_allowed(Cpu *scratch, uint64_t item, int type, int value, const char *name, bool equipped, int action) {
     if (type != 0 && type != 1 && type != 3) return drop_reject("unsupported-type");
     if (!drop_range(item, 0x38) || !LD8(item + 0x25) || value <= 0)
         return drop_reject("invalid-item");
@@ -147,14 +150,20 @@ static bool drop_allowed(Cpu *scratch, uint64_t item, int type, int value, const
     uint64_t iter = scratch->sp + 0x10, guest_name = scratch->sp + 0x30;
     memset((void *)(uintptr_t)iter, 0, 16);
     memcpy((void *)(uintptr_t)guest_name, name, strlen(name) + 1);
-    // Reject unknown actors explicitly; hasTag=false alone cannot distinguish
-    // a failed lookup from a known actor without that tag.
-    if (!drop_call(scratch, g_site.actor_info_lookup, info, iter, guest_name))
-        return drop_reject("unknown-actor");
-    if (drop_call(scratch, g_site.actor_info_has_tag, info, iter, 0x4850af43u))
-        return drop_reject("Important-tag");
-    if (drop_call(scratch, g_site.actor_info_has_tag, info, iter, 0x4873f474u))
-        return drop_reject("NotDropFromPlayer-tag");
+    if (!drop_call(scratch, g_site.actor_info_lookup, info, iter, guest_name)) {
+        // A real pouch slot can hold an ActorLink-only MOD weapon. Direct
+        // deletion needs its equipment profile and Important policy, while a
+        // world drop still requires the game's ActorInfo record.
+        if (action != DROP_FROM_INVENTORY || !actor_catalog_mod_equipment_removable(name, type))
+            return drop_reject("unknown-actor");
+    } else {
+        if (drop_call(scratch, g_site.actor_info_has_tag, info, iter, 0x4850af43u))
+            return drop_reject("Important-tag");
+        // NotDropFromPlayer forbids creating a world drop, not direct removal
+        // of the selected pouch record.
+        if (action == DROP_TO_WORLD && drop_call(scratch, g_site.actor_info_has_tag, info, iter, 0x4873f474u))
+            return drop_reject("NotDropFromPlayer-tag");
+    }
     drop_reason = "allowed";
     return true;
 }
@@ -231,7 +240,7 @@ void quick_drop_action_request(Cpu *c, uint64_t screen, uint64_t mgr, uint64_t i
     bool equipped = !!LD8(item + 0x24);
     bool ok = count > slot && count <= 20 && drop_cache_compatible(equipped_cache, item, equipped) &&
         drop_call(&scratch, g_site.pouch_page_item, mgr, tab, slot) == item &&
-        drop_allowed(&scratch, item, type, value, name, equipped);
+        drop_allowed(&scratch, item, type, value, name, equipped, DROP_TO_WORLD);
     if (ok) {
         pending_drop.screen = screen;
         pending_drop.mgr = mgr;
@@ -282,7 +291,7 @@ static void drop_execute(Cpu *c) {
                 bool ok = drop_locate(&scratch, request.mgr, request.item, &tab, &slot);
                 if (ok && !drop_cache_compatible(LD64(request.mgr + 0x447e0 + (uint64_t)request.type * 8), request.item, request.equipped))
                     ok = drop_reject("changed-equipped-item");
-                if (ok) ok = drop_allowed(&scratch, request.item, request.type, request.value, request.name, request.equipped);
+                if (ok) ok = drop_allowed(&scratch, request.item, request.type, request.value, request.name, request.equipped, DROP_TO_WORLD);
                 if (ok && request.equipped) {
                     if (!drop_equipped_begin(&scratch, &request, tab, slot))
                         LOG("[quick-drop] equipped drop rejected name=%s reason=%s; inventory unchanged\n", request.name, drop_reason);
@@ -464,6 +473,30 @@ static bool drop_equipped_begin(Cpu *cpu, const DropRequest *request, int tab, i
     LOG("[quick-drop] equipped native drop pending name=%s category=%d actor=%" PRIx64 "; selector closing\n",
         equipped_drop.name, category, actor);
     drop_release_locals(cpu);
+    return true;
+}
+
+bool quick_drop_action_inventory_check(Cpu *c, uint64_t mgr, uint64_t item, int tab, int slot,
+                                      const char *name, const char **reason) {
+    *reason = "inventory drop is unavailable";
+    if (!quick_drop_action_init() || quick_drop_action_busy() || pending_drop.item ||
+        !name || strnlen(name, DROP_NAME_CAP) >= DROP_NAME_CAP ||
+        !drop_range(mgr, 0x45000) || !drop_range(item, 0x38) ||
+        tab < 0 || tab >= 50 || slot < 0 || slot >= 20) return false;
+    Cpu scratch;
+    if (!drop_scratch(c, &scratch)) return false;
+    int type = (int32_t)LD32(item + 0x18), value = (int32_t)LD32(item + 0x20);
+    bool equipped = !!LD8(item + 0x24);
+    drop_reason = "inventory-slot-mismatch";
+    if (drop_call(&scratch, g_site.pouch_page_item, mgr, tab, slot) != item ||
+        !drop_allowed(&scratch, item, type, value, name, equipped, DROP_FROM_INVENTORY)) {
+        *reason = drop_reason;
+        return false;
+    }
+    if (equipped && !drop_unique_equipped(&scratch, mgr, item, type)) {
+        *reason = "equipped inventory identity is ambiguous";
+        return false;
+    }
     return true;
 }
 

@@ -1706,5 +1706,5 @@ T("Beams of sunlight through trees and openings. Off: no beams.", "Raios de sol 
 T("Lamp and torch light", "Luz de lâmpadas e tochas")
 T("The light lamps, torches and fires cast around them. Off: the flames still glow, faster at night.", "A luz que lâmpadas, tochas e fogueiras lançam ao redor. Não: as chamas ainda brilham, mais rápido à noite.")
 T("HUD", "")
-T("Treasure Chest", "Baú do tesouro")
 T("Summoning %s", "Invocando %s")
+T("Deck notifications", "Notificações do baralho")

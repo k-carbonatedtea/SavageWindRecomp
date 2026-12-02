@@ -48,6 +48,7 @@
 #include <string.h>
 
 #include "../game_sites.h"
+#include "../actor_spawn.h"
 #include "../hle.h"
 #include "../kernel.h"
 #include "../rt.h"
@@ -399,6 +400,13 @@ static void log_screens(void);
 // The frame's length in console frames (VFR's interval ratio as set below: 1 at 30 fps, 0.5 at 60), for game code
 // patched to scale a per-update step it doesn't scale itself
 static volatile float g_frame_ratio = 1;
+static uint64_t game_vfr;
+
+float framepace_game_delta(void) {
+    return game_vfr ? VF(float, game_vfr, 0x98) / 30.0f : 0;
+}
+
+RT_ON_RESET(framepace_clock_reset) { game_vfr = 0; }
 
 // TimeMgr also uses the normal clock increment for its cloud accumulator. The
 // native frame delta, time gates, and separate Blood Moon timer stay in the game.
@@ -683,8 +691,10 @@ static uint64_t shown_frames;
 uint64_t framepace_shown_frame(void) { return __atomic_load_n(&shown_frames, __ATOMIC_RELAXED); }
 
 void rt_vfr_update(uint64_t vfr) {
+    game_vfr = vfr;
     __atomic_fetch_add(&game_frames, 1, __ATOMIC_RELAXED);
     gamelib_sync();
+    if (g_settings.actor_mgr_port) actor_spawn_frame();
     {
         extern uint64_t renderer_present_count(void);
         static uint64_t presented = ~0ull;

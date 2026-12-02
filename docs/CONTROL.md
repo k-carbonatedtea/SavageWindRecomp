@@ -53,6 +53,10 @@ and load a save. The setting is stored as `actor_mgr_port` in `savagewind.ini`. 
 The game listens on `127.0.0.1` during that play session. The companion and developer sockets can use their own ports.
 
 Open **actor_sender.exe** and enter the launcher's port under **Connection and names**.
+The upper-right indicator turns green after the service answers a status probe,
+and red when the selected port stops responding. Fixed Actor IDs show the game's stock item
+icon or compendium photo when one exists. The sender asks the running game for these images
+and keeps them in memory.
 A new workspace opens the tutorial on its first card. In an existing workspace,
 open **新手教学** in the sidebar to add the tutorial or return to your edited copy.
 Open the selected card's **教学** tab for its steps and the result to look for.
@@ -100,16 +104,41 @@ Actor ID to that parameter. You can still type the value yourself. Choose
 **All** to include manually named custom Actors outside the game's categories.
 Both the names you enter and the scanned game names work offline.
 
+The Actor ID and each text equipment parameter (`EquipItem1`, `EquipItem2`
+and other numbered slots, plus `ArrowName`) can each have a candidate pool.
+For example, give the Actor ID two monster IDs and give `EquipItem1` two
+weapon IDs. With both fields set to random and a spawn count of four, the
+sender draws a monster and a weapon independently for each of the four spawns.
+Choices have equal probability and can repeat. Switching a field back to
+fixed restores its typed value and retains its candidates for later use.
+
+Choose **按分类随机** in the Actor ID or equipment slot's pool to draw directly
+from the local catalog. Each field remembers its own selection. Selecting
+**敌人** for the Actor ID and **单手武器** and **双手武器** for `EquipItem1` draws
+an enemy and a weapon independently for each spawn. IDs belonging to multiple
+selected categories enter the draw once. Scanned classifications take
+precedence over the naming conventions used for manually named Actors.
+
+For a treasure chest, open the pool on its string `DropActor` parameter.
+Choose individual rewards or one or more loot categories such as materials
+and one-handed weapons. With a card quantity of five, the sender draws and
+assigns a separate reward to each of the five chests. The **材料** filter
+includes raw ingredients, ores and monster parts. Use **材料与物品** to
+include other inventory items, such as cooked food.
+
 Add a lightning card to the same deck to target living enemies around Link.
 Each lightning card has its own radius, instant-defeat or fixed-damage mode,
 notification and shortcut. Run one card, draw N distinct cards, or run the whole
-deck in order. Actor cards submit their spawn counts to the game's creation
-queue. Lightning cards hit enemies present when the game processes the strike.
-The result reports queued Actors and lightning hits and defeats separately.
+deck in order. Actor, lightning, weather and regional atmosphere cards share one
+queue. You can choose **Execute all** in the inventory or weapon selector and
+close the UI when ready. The game processes cards in deck order, including all
+Actors requested by each card, before advancing to the next card. A lightning
+card targets enemies around Link at execution time. Its enabled HUD notice
+reports the strike result.
 
-Open **Weather deck** in the sidebar to get nine weather cards and three regional
-atmosphere cards. Draw one at random, edit the deck or add a weather card to an
-existing deck. Weather uses the game's own clear, cloudy, rain, heavy rain, snow,
+Use **+ Weather/atmosphere card** in the card list to add a card to the current deck.
+The tutorial includes examples of changing and restoring both settings.
+Weather uses the game's own clear, cloudy, rain, heavy rain, snow,
 heavy snow, thunderstorm, thunder rain and sun shower modes. Regional atmospheres
 add a depth-dependent sand haze, dense fog or moving heat distortion to the Vulkan
 world view before the HUD. Each card changes one of these two settings. For
@@ -122,12 +151,30 @@ offers the two weather filters for suppressing rain or thunderstorms. Enable the
 card's notification to show a message in the top HUD. `{name}` inserts the
 selected option's display name.
 
+Enable **Limit duration** on a weather or atmosphere card to choose seconds or
+minutes (1 second through 24 hours). Start and finish messages can both be
+edited, with the same display-name placeholders. Turning off the card's
+notification hides both messages. The sender starts its real-time countdown when the game applies the card.
+A card waiting in the menu queue shows as pending. Once started, the countdown
+continues in menus and cutscenes and while the sender is in the background.
+At expiry, the sender requests natural weather or regional atmosphere for that
+effect. The game can show the finish notification when the HUD is available.
+Weather and atmosphere have independent timers. A newer card on the same
+channel takes over. Closing the sender normally releases its temporary effects
+while the game is connected.
+
 On game version 1.9.0 each enabled card can show one native banner at the top
 of the HUD after the game accepts at least one Actor. Leave the message empty for
 the localized default, enter literal text, or insert `{name}`, `{actor}` and
 `{count}` for the display name, Actor ID and accepted count. For example,
 `{name} ×{count}` displays the count even when it is one. Turn off the card's
 notification to spawn its Actors silently.
+
+For spawn and inventory notifications, `{name}` uses an explicit display name
+or the Actor's Chinese name from the active game and mods. The native lookup
+checks Simplified Chinese, then Traditional Chinese. If neither supplies a
+name, the HUD shows the exact Actor ID for that instance. The same rule applies
+to the default notification. A literal message is displayed as entered.
 
 The sender keeps its portable data beside `actor_sender.exe`. Copy these files
 with the executable to carry the configuration and names to another folder.
@@ -170,14 +217,23 @@ lightning effect is placed at the affected enemy. The reply distinguishes
 matched, damaged and defeated enemies. An optional top HUD message accepts
 `{matched}`, `{hit}` and `{count}` (defeated).
 
-Open **Item catalog** to read the running game's current text language and
-inventory actors. Browse single-handed weapons, two-handed weapons, spears, bows,
-arrows, shields, armor or items. Search by name or Actor ID and use a selected
-entry as the current card's Actor. Variants sharing a translated name retain
-their own Actor IDs. The catalog includes game resources independently of what
-Link is currently carrying.
+The sender automatically reads the Actor catalog once per connection, after the
+game files are ready. Opening a picker or changing categories uses the cached
+catalog. Choose **刷新 Actor ID** in a picker or the catalog to refresh it
+manually. Start the game with the desired mods enabled. The sender reads the
+effective Actor catalog and Simplified Chinese
+names from the active RomFS layers. Names can fall back to the current game
+language or the Actor ID. The sender keeps each Actor's ID, name and category
+beside the executable for offline use. A completed refresh replaces the previous
+game catalog. Removing a mod and refreshing removes its exclusive scan entries.
+Names explicitly supplied by the player remain available. Actor ID pickers,
+equipment slots and chest contents use the same catalog for selection and random
+draws, including custom IDs that do not follow the base game's naming conventions.
 
-The same ActorMgr port accepts the following one-line UTF-8 queries. Each
+The readiness probe `STATUS 2` returns `ACTORMGR 2 0` during startup and
+`ACTORMGR 2 1` once the game files are mounted. Legacy clients can still send
+`STATUS 1` and receive `ACTORMGR 1`. The same ActorMgr port accepts the
+following one-line UTF-8 queries. Each
 returns one JSON line or an `ERROR` line. A strike runs once. If its connection
 closes before a reply, check the world before issuing another strike.
 
@@ -186,6 +242,7 @@ SCAN 1 50
 STRIKE 1 50 100 @notice=%7Bhit%7D%20hit
 STRIKE 1 50 defeat
 CATALOG 1 0 0
+CATALOG 2 0 0
 WEATHER 1 heavy_rain
 ATMOSPHERE 1 dense_fog
 ATMOSPHERE 1 region
@@ -198,6 +255,71 @@ Catalog responses contain `generation`, `total` and up to 64 `items`. Request th
 next page using the returned generation and the number of entries already read.
 If the language or game session changes, start a fresh catalog at generation
 and offset zero.
+`CATALOG 2` returns `authoritative: true` on each page. Its rows include
+`name_source` (`mod`, `game` or `id`), the effective category, and the
+`original_name` from the same language when available. The separate
+`chinese_name` field carries the Chinese translation for notifications, or an
+empty string if it is unavailable. Older hosts may omit this field. The `source` field
+describes the catalog entry. Mods that only replace a model or texture can
+retain the original catalog entry. `CATALOG 1` retains its original inventory
+categories and the current game language for older clients.
+
+`EVENT 1 <flow> <entry> [@notice=text]` requests the named EventFlow entry using
+the native event manager. Flow names exclude the extension and contain at most
+63 ASCII letters, digits, underscores, hyphens or dots; entries allow the same
+characters up to 127 bytes. The loaded game library must support native event
+requests. It requires a playable world with no active event; native event
+resources, actor bindings and scene conditions still apply. A direct command
+replies with `{"event":"...","entry":"...","status":"requested"}` when the native
+manager accepts the request. Decks can wrap it in `QUEUE 1` or `QUEUE 2` like
+other cards; the admission reply does not confirm that an event has completed.
+
+`INVENTORY 1 <add|remove> <actor|random|slot|equipped> <target> <count> [@notice=text]`
+operates on ordinary melee weapons, bows and shields through native inventory
+APIs. Add uses `actor <ActorID>` and a count of 1–99. Remove selects exactly one
+live record, so its count must be 1. Selectors for removal are:
+
+- `actor <ActorID>`: the first matching record in the current inventory order.
+- `random <category>`: a random eligible record currently owned in that category.
+- `slot <category>:<position>`: the current category's one-based position, including equipped records.
+- `equipped <category>`: the item currently equipped in that equipment category.
+
+Category keys are `weapon` (all melee weapons), `bow`, `shield`, `sword`,
+`lsword`, `spear` and `equipment` (melee weapons, bows and shields together).
+An enabled mod's ordinary equipment is eligible under the same selectors.
+The melee subcategories use the weapon profile, so a custom Actor ID can be
+selected as a sword, longsword or spear without a vanilla naming prefix.
+`equipped` requires a specific category rather than `equipment`. Positions are
+resolved when the card executes, after preceding cards; they do not store an
+item identity when a deck is saved. Same-ID records retain their individual
+identity during exact slot removal. Important/protected equipment is refused.
+Removal directly erases the selected native record and creates no ground item.
+Ordinary MOD equipment marked `NotDropFromPlayer` is eligible for both random
+and numbered-slot removal. A weapon registered only through a MOD ActorLink
+must match the live pouch type and pass the same `Important` check.
+Equipped equipment is first unequipped by the game, then erased. Unsupported
+exact slots in an older game library are refused without removing any item.
+
+```text
+INVENTORY 1 add actor Weapon_Sword_001 2
+INVENTORY 1 remove actor Weapon_Sword_001 1
+INVENTORY 1 remove random weapon 1
+INVENTORY 1 remove slot bow:2 1
+QUEUE 2 42 0 2000 INVENTORY 1 remove equipped shield 1 @notice=Removed%20%7Bname%7D
+```
+
+Direct replies contain `inventory`, `changed` and `pending`. A true `pending`
+means the game accepted an unequip request; it does not confirm deletion.
+Queued cards retain FIFO order while that request is pending. If native
+unequipping never completes, the card is canceled after ten playable game-time
+seconds, allowing later cards to continue. Menus, overlays and events suspend
+this countdown; a changed world, inventory manager or player cancels the old
+request. Add can partially succeed when only some inventory slots are free;
+`changed` and `{count}` report the actual accepted quantity. Optional notices
+use percent-encoded UTF-8 and expand `{name}`, `{actor}` and `{count}`. An
+Actor-ID selector can also include an explicit display name using `@name=`.
+Random and positional removals resolve the name from the actual item. No notice
+is sent for a failed or canceled deletion.
 
 `WEATHER 1 <key>` accepts the same keys as the console's `weather` command.
 Its reply contains `weather`, `status` and, when available, the game's current
@@ -207,10 +329,70 @@ weather in `now`. Status is `applied`, `filter_set`, `cutscene_deferred` or
 `applied` or `released`. Both commands require a playable world and accept
 `@notice=<percent-encoded UTF-8>` for an optional top HUD message.
 
+`WEATHER 2 <key> <seconds>` and `ATMOSPHERE 2 <key> <seconds>` add a native
+game-time countdown of 1..86400 seconds. Both accept optional `@notice=<text>`
+and `@finish=<text>` with percent-encoded UTF-8 text (511 decoded bytes each).
+The finish message is shown once when the channel returns to its natural
+state; a replacement card or world change cancels the previous finish message.
+Version 1 retains its permanent-until-replaced behavior.
+
+The desktop sender uses `WEATHER 3 <key> <token>` and
+`ATMOSPHERE 3 <key> <token>` for timed cards. Each execution needs its own
+nonzero unsigned 64-bit token and may include `@notice=<text>`. The sender
+queries `EFFECT 1 <weather|atmosphere> <token>`. The JSON response contains
+`state`, `started` and `elapsed_ms`. Once the game applies the effect, the
+sender uses the reported age to set a local monotonic deadline. Time spent
+waiting in the game menu before execution is excluded.
+
+At the deadline the sender issues `WEATHER_END 1 <token>` or
+`ATMOSPHERE_END 1 <token>`, optionally with `@notice=<finish-text>`. The
+game restores the natural setting when the token owns that effect and delivers
+the finish message when gameplay resumes. Repeating an end request or ending
+a replaced token leaves the current effect alone. Ending a pending token
+cancels the queued effect.
+
+To queue a deck, send its cards in order, prefixing each complete command with
+`QUEUE 1 `. All card types use the same admission reply, `QUEUED`. For
+example, the following deck requests a chest, then a lightning strike, rain
+and dense fog, in that order.
+
+```text
+QUEUE 1 SPAWN 2 TBox_Field_Iron front 0 0.2 3 0 0 0 1 1 1 1 DropActor=string:Item_Fruit_A
+QUEUE 1 STRIKE 1 20 100 @notice=%7Bhit%7D%20hit
+QUEUE 1 WEATHER 1 rain
+QUEUE 1 ATMOSPHERE 1 dense_fog
+```
+
+For deck notification settings, use `QUEUE 2 <group> <sound> <duration_ms> <command>`.
+Use the same nonzero unsigned 64-bit decimal group ID on cards belonging to one
+deck. It identifies rapid notifications that the HUD can combine. Set sound to
+`0` for a silent banner or `1` for the usual sound. Set the duration to `0` for
+the default or to 500–15000 milliseconds. The card's own notification switch
+still controls whether a banner is shown. For example, this command requests
+a silent two-second banner for a spawn in deck 42.
+
+```text
+QUEUE 2 42 0 2000 SPAWN 2 TBox_Field_Iron front 0 0.2 3 0 0 0 1 1 1 1 DropActor=string:Item_Fruit_A
+```
+
+Consecutive enabled notices from the same group with the same sound and duration
+share a banner when they arrive less than 600 ms apart. A continuous burst is
+split into windows of at most two seconds. Repeated spawns with the same Actor,
+name and template show the total accepted quantity (including in `{count}`).
+Repeated identical action messages get a repetition count. A mix of different
+messages shows “Deck notifications ×N”, counting the notices in that burst.
+The cards themselves execute individually, in order.
+
+Each inner command can occupy up to 4096 bytes before LF, excluding the queue
+header. Up to 1024 cards can wait at once. A full queue returns
+an explicit error. Retry only the rejected card when capacity is available.
+An acknowledged card remains in the game queue after its client disconnects.
+Loading a save or leaving the world cancels pending cards.
+
 The desktop sender is maintained in the separate `SavageWindActorSender` repository.
 
 Each request is one ASCII line terminated by LF.
-The limit is 4096 bytes before LF, including the optional CR. Actor IDs use 1–63 ASCII letters, digits or underscores.
+The limit is 4096 bytes before LF, including the optional CR. Actor IDs use 1–63 ASCII letters, digits, underscores or hyphens.
 ActorMgr accepts the following field order:
 
 ```text
@@ -238,8 +420,8 @@ SPAWN 2 TBox_Field_Iron front 0 0.2 3 0 0 0 1 1 1 1 DropActor=string:Item_Fruit_
 
 Protocol 3 adds optional notice metadata independently of the Actor parameters. `@notice` is a literal message
 or a template with `{name}` (display name), `{actor}` (Actor ID), and `{count}` (the number accepted by the native
-creator). Unknown placeholders remain literal. `@name` supplies a display name, preferred to the game's localized
-Actor-name lookup and the Actor ID fallback. `@mute=true` suppresses the game notice for this request. Without a
+creator). Unknown placeholders remain literal. `@name` supplies a display name that takes precedence over the
+game's Chinese name and the Actor ID fallback. `@mute=true` suppresses the game notice for this request. Without a
 custom message, the existing localized summoning message and count suffix are used. Percent signs are literal text;
 custom text is never treated as a printf format. Metadata text uses the same percent-encoded UTF-8 bytes as string
 parameters: for example `{name} ×{count}` becomes `%7Bname%7D%20%C3%97%7Bcount%7D`. Notice text may contain up to 511
@@ -259,7 +441,9 @@ before execution and reports when the selected parameters and transform exceed
 the available space.
 
 Read one newline-terminated reply per request. `QUEUED` acknowledges that the game accepted the request into its
-queue. Link's update calls the native Actor creator, which can still refuse an unknown Actor ID or an unavailable
+queue. In a loaded world you can send spawn requests while the inventory, map, weapon quick selector or host
+menu is open. They keep their order and run when gameplay resumes. Loading a save or leaving the world
+cancels pending spawns. Link's update calls the native Actor creator, which can still refuse an unknown Actor ID or an unavailable
 resource. The game log records the native creator's decision. A valid request that the game cannot queue gets
 `ERROR <reason>`, and the client can keep using the connection. Malformed input receives an error and closes
 the connection, discarding any following lines. If the connection is lost before the acknowledgment arrives,

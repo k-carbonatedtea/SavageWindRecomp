@@ -62,6 +62,11 @@ PAD_QUERY = ('a9be7bfd a9014ff4 910003fd 7100a43f 90000008/9f00001f 91000108/ffc
 OPT_TWO_SITES = ('opt_two_redraw', 'opt_two_select', 'opt_two_state', 'opt_two_decide', 'opt_two_after', 'opt_two_row_state', 'opt_two_update_control', 'opt_two_initial_control', 'opt_two_left', 'opt_two_right', 'opt_two_text', 'opt_two_help', 'opt_two_pane_calc')
 
 SITES = [
+    # EventFlow info and manager request wrappers, from the native 1.9.0
+    # callers 0607504 and 1425c5c. The wrapper owns the queued copy.
+    Site('event_info_init', 'code', 'a9bd7bfd a90157f6 a9024ff4 910003fd 52800809 aa0003e8 b9003809 aa0003e9', 0),
+    Site('event_info_destroy', 'code', 'a9be7bfd f9000bf3 910003fd 90000008/9f00001f 91000108/ffc003ff f9000008 aa0003f3 f940a400 b4000000/ff00001f f9400008 f9400508 d63f0100 f900a67f f9400bf3', 0),
+    Site('event_request', 'code', 'd101c3ff a9057bfd f90033f3 910143fd aa0003f3 b4000002/ff00001f 39419048 71000d1f', 0),
     # Loaded enemy combat: ProcessMgr's own locked iterator, Actor RTTI/profile
     # query, and thunder's effect-only path (no LightningShockwave collider).
     # Native 1.9.0 callers: 1519ce0, 1070fd4 and 142cdfc respectively.
@@ -510,6 +515,17 @@ SITES = [
     Site('item_tick', 'code', 'd101c3ff fd000be8 a9027bfd a90367fa a9045ff8 a90557f6 a9064ff4 910083fd f9400c14', 0),
     Site('pouch_item_get', 'code', 'd10243ff a9037bfd a9046ffc a90567fa a9065ff8 a90757f6 a9084ff4 9100c3fd f90003e3', 0),
     Site('pouch_item_remove', 'code', 'd10203ff a9027bfd a9036ffc a90467fa a9055ff8 a90657f6 a9074ff4 910083fd 9100a013 aa0003f4 aa0103f6', 0),
+    # Native full inventory menu's unequip action (callers e3eaac, e3f564,
+    # e3f7cc): clears the exact page/slot's equipped bit, saves GameData, and
+    # returns the same per-type default SafeString as pouch_default_name.
+    Site('pouch_unequip', 'code', 'a9bc7bfd f9000bf7 a90257f6 a9034ff4 910003fd 9100a013 aa0003f4 2a0203f5', 0),
+    # Exact-record removal and its complete reconciliation sequence. Native
+    # 1.9.0 remove-by-name's matched branch d93480 clears its two caches,
+    # removes the pointer, then saves records, rebuilds pages and type heads.
+    Site('pouch_remove_record', 'code', 'a9be7bfd a9014ff4 910003fd b9801408 aa0003f4 aa0103f3 8b010100 94000000/fc000000', 0),
+    Site('pouch_save_records', 'code', 'd10383ff fd003be8 a9087bfd a9096ffc a90a67fa a90b5ff8 a90c57f6 a90d4ff4 910203fd 91411008', 0),
+    Site('pouch_rebuild_pages', 'code', 'd102c3ff a9057bfd a9066ffc a90767fa a9085ff8 a90957f6 a90a4ff4 910143fd 91411008', 0),
+    Site('pouch_rebuild_heads', 'code', '9141100a 91411011 91411012 aa1f03e8 aa1f03e9 aa1f03eb aa1f03ec aa1f03ed', 0),
     Site('pouch_mgr', 'got', '90000017/9f00001f aa0003f5 f94002f7/ffc003ff 910003e0 f94002f6 94000000/fc000000 2a0003e2 '
          'aa1603e0', 2),
     # A treasure chest put in the world with an item in it (runtime/items.c items_request_chest), as the amiibo drop does
@@ -661,6 +677,9 @@ SITES = [
 # second group it turns it without the game's camera inversion options. Without the pause System page's sites it
 # has no Achievements button (Achievements are still in Options).
 OPTIONAL_GROUPS = [
+    ('pouch_unequip',),
+    ('pouch_remove_record', 'pouch_save_records', 'pouch_rebuild_pages', 'pouch_rebuild_heads'),
+    ('event_info_init', 'event_info_destroy', 'event_request'),
     ('combat_process_mgr', 'combat_process_next', 'combat_actor_profile', 'combat_lock', 'combat_unlock',
      'combat_effect_mgr', 'combat_effect_create', 'combat_effect_alive', 'combat_effect_matrix', 'combat_lightning_name'),
     ('notice_hud_enqueue', 'notice_hud_text'),
@@ -949,6 +968,9 @@ KNOWN = {
         'pause_state': 0x7001e1611c,
         'tp_gate': 0x70010b7a40,
         'event_mgr': 0x7001e3a638,
+        'event_info_init': 0x70011126b8,
+        'event_info_destroy': 0x70011128b4,
+        'event_request': 0x700110d500,
         'controller_step': 0x7001dad0e0,
         'player_info': 0x7001e13ed0,
         'world_mgr': 0x7001e57580,
@@ -1026,6 +1048,11 @@ KNOWN = {
         'item_tick': 0x7000cc4c3c,
         'pouch_item_get': 0x7000d921bc,
         'pouch_item_remove': 0x7000d93320,
+        'pouch_unequip': 0x7000d9774c,
+        'pouch_remove_record': 0x7000d95d0c,
+        'pouch_save_records': 0x7000d92954,
+        'pouch_rebuild_pages': 0x7000d90898,
+        'pouch_rebuild_heads': 0x7000d93568,
         'pouch_mgr': 0x7001e18570,
         'actor_create': 0x7001535b10,
         'actor_creator': 0x7001e95430,

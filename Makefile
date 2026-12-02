@@ -821,7 +821,7 @@ test-control: $(B)/test_control
 
 .PHONY: test-control
 
-$(B)/test_actor_mgr: tools/test_actor_mgr.c runtime/actor_mgr.c runtime/actor_mgr.h runtime/actor_live.h runtime/actor_spawn.h runtime/local_socket.h runtime/weather.h runtime/region_atmosphere.h
+$(B)/test_actor_mgr: tools/test_actor_mgr.c runtime/actor_mgr.c runtime/actor_mgr.h runtime/actor_icon.h runtime/actor_live.h runtime/actor_spawn.h runtime/local_socket.h runtime/weather.h runtime/region_atmosphere.h
 	@mkdir -p $(B)
 	$(CC) -O1 -g -Wall $(OSFLAGS) -Iruntime -o $@ $(filter %.c,$^) -lpthread -lm \
 	    $(if $(filter windows,$(PLATFORM)),-lws2_32)
@@ -851,14 +851,38 @@ test-actor-combat: $(B)/test_actor_combat
 
 .PHONY: test-actor-combat
 
-test-actor-mgr: $(B)/test_actor_mgr $(B)/test_actor_spawn $(B)/test_actor_notice $(B)/test_actor_notice_text $(B)/test_actor_catalog
+$(B)/test_actor_icon: tools/test_actor_icon.c runtime/actor_icon.c runtime/actor_icon.h runtime/actor_catalog.h runtime/items.h
+	@mkdir -p $(B)
+	$(CC) -O1 -g -Wall $(OSFLAGS) -Iruntime -o $@ $(filter %.c,$^)
+
+test-actor-mgr: $(B)/test_actor_mgr $(B)/test_actor_spawn $(B)/test_actor_notice $(B)/test_actor_notice_text $(B)/test_actor_catalog $(B)/test_actor_icon
 	$(B)/test_actor_mgr
 	$(B)/test_actor_spawn
 	$(B)/test_actor_notice
 	$(B)/test_actor_notice_text
 	$(B)/test_actor_catalog
+	$(B)/test_actor_icon
 
 .PHONY: test-actor-mgr
+
+$(B)/test_actor_inventory: tools/test_actor_inventory.c runtime/actor_inventory.c $(RT_HDRS)
+	@mkdir -p $(B)
+	$(CC) -std=gnu11 -O1 -g -Wall $(OSFLAGS) -Iruntime -o $@ $<
+
+test-actor-inventory: $(B)/test_actor_inventory
+	$(B)/test_actor_inventory
+
+.PHONY: test-actor-inventory
+
+$(B)/test_actor_inventory_erase: tools/test_actor_inventory_erase.c runtime/actor_inventory_erase.c $(RT_HDRS)
+	@mkdir -p $(B)
+	$(CC) -std=gnu11 -O1 -g -Wall $(OSFLAGS) -Iruntime -o $@ $<
+
+test-actor-inventory-erase: $(B)/test_actor_inventory_erase
+	$(B)/test_actor_inventory_erase
+
+test-actor-inventory: test-actor-inventory-erase
+.PHONY: test-actor-inventory-erase
 
 $(B)/test_actor_live: tools/test_actor_live.c runtime/actor_live.c $(RT_HDRS)
 	@mkdir -p $(B)
@@ -867,7 +891,15 @@ $(B)/test_actor_live: tools/test_actor_live.c runtime/actor_live.c $(RT_HDRS)
 test-actor-live: $(B)/test_actor_live
 	$(B)/test_actor_live
 
-test-actor-mgr: test-actor-live test-actor-combat
+$(B)/test_actor_event: tools/test_actor_event.c runtime/actor_event.c $(RT_HDRS)
+	@mkdir -p $(B)
+	$(CC) -O1 -g -Wall $(OSFLAGS) -Iruntime -o $@ $<
+
+test-actor-event: $(B)/test_actor_event
+	$(B)/test_actor_event
+
+test-actor-mgr: test-actor-live test-actor-combat test-actor-event test-actor-inventory
+.PHONY: test-actor-event
 .PHONY: test-actor-live
 
 $(B)/test_weather: tools/test_weather.c runtime/weather.c $(RT_HDRS)
@@ -1080,11 +1112,16 @@ test-quick-inventory-font: $(B)/test_quick_hint_font
 .PHONY: test-quick-inventory-font
 endif
 
-ifeq ($(PLATFORM),linux)
 $(B)/test_quick_drop_action: tools/test_quick_drop_action.c runtime/quick_drop_action.c $(RT_HDRS)
 	@mkdir -p $(B)
 	$(CC) -std=gnu11 -O1 -g $(OSFLAGS) $(DEPINC) -Iruntime -o $@ $<
 
+test-quick-drop-action: $(B)/test_quick_drop_action
+	$(B)/test_quick_drop_action
+
+.PHONY: test-quick-drop-action
+
+ifeq ($(PLATFORM),linux)
 $(B)/test_quick_drop_input: tools/test_quick_drop_input.c runtime/quick_drop_action.c runtime/hle/input.c tools/test_freecam_disabled.h $(RT_HDRS)
 	@mkdir -p $(B)
 	$(CC) -std=gnu11 -O1 -g -ffunction-sections -fdata-sections $(OSFLAGS) $(DEPINC) -Iruntime -o $@ $< $(TEST_LD) -lm

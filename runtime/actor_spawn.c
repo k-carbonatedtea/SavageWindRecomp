@@ -2,15 +2,19 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "actor_spawn.h"
+#include "actor_id.h"
 #include "actor_live.h"
+#include "actor_event.h"
 #include "actor_notice.h"
 #include "framepace.h"
 #include "game_sites.h"
 #include "hle.h"
 #include "platform.h"
+#include "ui/menu.h"
 
 // World actors use a separate queue: a large count cannot delay pouch/reward requests.
 // The listener only sees this host snapshot; all guest pointers are read on the game thread.
@@ -25,14 +29,38 @@ static int g_spawn_text_count;
 // the same vector under the second key, only for this exact guest pointer.
 static const char equipment_scale_keys[] = "@S\0ActorMgr.EquipmentScale";
 static _Atomic uint64_t g_equipment_scale_keys;
-static ActorSpawn g_spawn_req[ACTOR_SPAWN_CAP];
-static int g_spawn_head, g_spawn_count, g_spawn_actors, g_spawn_succeeded;
+typedef struct CardJob {
+    struct CardJob *next;
+    bool action;
+    union { ActorSpawn spawn; ActorLiveCommand live; };
+} CardJob;
+enum { CARD_QUEUE_CAP = 1024 };
+static CardJob *g_spawn_head, *g_spawn_tail;
+static int g_spawn_count, g_spawn_actors, g_spawn_succeeded;
 static uint64_t g_spawn_link, g_spawn_creator, g_spawn_seen_ns;
+static bool g_spawn_menu;
 static pthread_mutex_t g_spawn_lock = PTHREAD_MUTEX_INITIALIZER;
+// The two native hooks have different safe operations. Only one may dispatch
+// cards or touch the notice backlog at a time, including during guest re-entry.
+static pthread_mutex_t g_dispatch_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void pop_card(void) { // g_spawn_lock held
+    CardJob *job = g_spawn_head;
+    g_spawn_head = job->next;
+    if (!g_spawn_head) g_spawn_tail = NULL;
+    g_spawn_count--;
+    free(job);
+}
 
 static void actor_spawn_clear(void) {
-    g_spawn_head = g_spawn_count = g_spawn_actors = g_spawn_succeeded = 0;
+    while (g_spawn_head) {
+        if (g_spawn_head->action)
+            actor_live_effect_cancel(g_spawn_head->live.atmosphere, g_spawn_head->live.effect_token);
+        pop_card();
+    }
+    g_spawn_actors = g_spawn_succeeded = 0;
     g_spawn_link = g_spawn_creator = g_spawn_seen_ns = 0;
+    g_spawn_menu = false;
     actor_notice_clear();
 }
 
@@ -146,9 +174,9 @@ static bool compact_rotation(const float rotation[3], size_t used) {
     return used > 0xc0 && rotation[0] == 0 && rotation[1] == 0 && rotation[2] == 0;
 }
 
-const char *actor_spawn_submit(const ActorSpawn *req) {
+static const char *validate_spawn(const ActorSpawn *req) {
     if (!req || !req->name[0] || !memchr(req->name, 0, sizeof req->name)) return "Actor name must contain 1..63 characters";
-    if (!actor_word(req->name)) return "Actor name must use letters, digits or underscores";
+    if (!actor_id_valid(req->name)) return "Actor name must use letters, digits, underscores or hyphens";
     if (req->count < 1 || req->count > ACTOR_SPAWN_CAP) return "Actor count must be between 1 and 32";
     for (int i = 0; i < 3; i++) {
         if (!isfinite(req->position[i]) || !isfinite(req->rotation[i]) || !isfinite(req->scale[i]))
@@ -179,23 +207,51 @@ const char *actor_spawn_submit(const ActorSpawn *req) {
     }
     if (compact_rotation(req->rotation, used)) used -= 9 + 12;
     if (used > 0xc0) return "Actor parameters exceed the game's 192-byte instance pack";
+    return NULL;
+}
+
+static const char *queue_card(const ActorSpawn *spawn, const ActorLiveCommand *action, bool legacy) {
     pthread_mutex_lock(&g_spawn_lock);
     const char *error = NULL;
     uint64_t now = plat_now_ns();
     // This is only an admission check. An accepted request waits through pauses;
     // elapsed time never drops it. A different Link/creator cancels it on the game thread.
-    if (!g_spawn_seen_ns || now - g_spawn_seen_ns > 1000000000ull)
+    if (!g_spawn_seen_ns || (!g_spawn_menu && !menu_is_open() && now - g_spawn_seen_ns > 1000000000ull))
         error = "No live world is ready for actor creation";
-    else if (g_spawn_actors + req->count > ACTOR_SPAWN_CAP)
+    else if (legacy && g_spawn_actors + spawn->count > ACTOR_SPAWN_CAP)
         error = "Actor creation queue is full (32 actors)";
+    else if (g_spawn_count >= CARD_QUEUE_CAP) error = "Card queue is full";
     else {
-        int tail = (g_spawn_head + g_spawn_count) % ACTOR_SPAWN_CAP;
-        g_spawn_req[tail] = *req;
-        g_spawn_count++;
-        g_spawn_actors += req->count;
+        CardJob *job = malloc(sizeof *job);
+        if (!job) error = "Cannot allocate queued card";
+        else {
+            job->next = NULL;
+            job->action = action != NULL;
+            if (action) job->live = *action;
+            else { job->spawn = *spawn; g_spawn_actors += spawn->count; }
+            if (g_spawn_tail) g_spawn_tail->next = job;
+            else g_spawn_head = job;
+            g_spawn_tail = job;
+            g_spawn_count++;
+        }
     }
     pthread_mutex_unlock(&g_spawn_lock);
     return error;
+}
+
+const char *actor_spawn_submit(const ActorSpawn *req) {
+    const char *error = validate_spawn(req);
+    return error ? error : queue_card(req, NULL, true);
+}
+
+const char *actor_spawn_submit_card(const ActorSpawn *req) {
+    const char *error = validate_spawn(req);
+    return error ? error : queue_card(req, NULL, false);
+}
+
+const char *actor_spawn_submit_action(const ActorLiveCommand *cmd) {
+    if (!cmd || !(cmd->strike || cmd->weather || cmd->atmosphere || cmd->event || cmd->inventory)) return "Expected a deck action";
+    return queue_card(NULL, cmd, false);
 }
 
 static uint64_t spawn_text(const char *text) {
@@ -336,19 +392,52 @@ bool actor_spawn_native(Cpu *original, const char *actor, const float pos[3], co
 // The manager update runs outside Link's actor job, where the native resolver
 // can retain other live actors before applying damage.
 void actor_mgr_world_tick(Cpu *cpu) {
+    if (pthread_mutex_trylock(&g_dispatch_lock)) return;
+    actor_inventory_tick(cpu);
     float link[3];
     uint64_t player = 0, creator = 0;
-    bool playable = !framepace_paused() && !framepace_in_event() && actor_spawn_world(link, &player, &creator);
+    bool playable = !framepace_paused() && !menu_is_open() && !framepace_in_event() && actor_spawn_world(link, &player, &creator);
     actor_live_tick(cpu, 0, playable ? player : 0);
+    for (int i = 0; playable && !actor_inventory_busy() && !actor_event_busy() && !framepace_in_event() && i < ACTOR_SPAWN_PER_TICK; i++) {
+        ActorLiveCommand cmd;
+        pthread_mutex_lock(&g_spawn_lock);
+        bool have = g_spawn_head && g_spawn_head->action && g_spawn_seen_ns &&
+                    player == g_spawn_link && creator == g_spawn_creator;
+        if (have) {
+            cmd = g_spawn_head->live;
+            pop_card();
+        }
+        pthread_mutex_unlock(&g_spawn_lock);
+        if (!have) break;
+        actor_live_execute_card(cpu, player, &cmd);
+    }
+    pthread_mutex_unlock(&g_dispatch_lock);
 }
 
-void actor_spawn_tick(Cpu *c, uint64_t sstr_vt) {
+// The frame loop keeps running while the inventory and weapon selector suspend
+// Link's update. Publish UI state here; the socket thread never reads guest memory.
+void actor_spawn_frame(void) {
+    actor_live_weather_frame();
+    bool leaving = framepace_loading_ui() || framepace_title_ui();
+    if (leaving) actor_live_weather_clear();
+    bool paused = !leaving && framepace_paused();
+    pthread_mutex_lock(&g_spawn_lock);
+    if (leaving) g_spawn_seen_ns = 0;
+    else if (g_spawn_menu && !paused && g_spawn_seen_ns) g_spawn_seen_ns = plat_now_ns();
+    g_spawn_menu = paused;
+    pthread_mutex_unlock(&g_spawn_lock);
+}
+
+static void spawn_update(Cpu *c, uint64_t sstr_vt) {
+    // A menu can suspend world updates, including publication of Link's transform.
+    // Validate world identity and resolve relative positions once gameplay resumes.
+    if ((framepace_paused() || menu_is_open()) && !framepace_loading_ui() && !framepace_title_ui()) return;
     float link[3];
     uint64_t player = 0, creator = 0;
     bool world = actor_spawn_world(link, &player, &creator);
     pthread_mutex_lock(&g_spawn_lock);
-    if (!world || (g_spawn_link && (g_spawn_link != player || g_spawn_creator != creator))) {
-        if (g_spawn_actors) LOG("[actor-spawn] discarded %d queued actors: world changed\n", g_spawn_actors);
+    if (!world || (g_spawn_link && (!g_spawn_seen_ns || g_spawn_link != player || g_spawn_creator != creator))) {
+        if (g_spawn_count) LOG("[actor-spawn] discarded %d queued requests: world changed\n", g_spawn_count);
         actor_spawn_clear();
     }
     if (world) {
@@ -357,18 +446,15 @@ void actor_spawn_tick(Cpu *c, uint64_t sstr_vt) {
         g_spawn_seen_ns = plat_now_ns();
     }
     pthread_mutex_unlock(&g_spawn_lock);
-    if (!world || framepace_paused() || framepace_in_event()) return;
+    if (!world || framepace_paused() || framepace_in_event() || actor_inventory_busy() || actor_event_busy()) return;
     actor_notice_tick(c);
     for (int i = 0; i < ACTOR_SPAWN_PER_TICK; i++) {
         pthread_mutex_lock(&g_spawn_lock);
-        bool have = g_spawn_count > 0;
+        bool have = g_spawn_seen_ns && g_spawn_head && !g_spawn_head->action;
         ActorSpawn req = {0};
         if (have) {
-            req = g_spawn_req[g_spawn_head];
-            if (!--g_spawn_req[g_spawn_head].count) {
-                g_spawn_head = (g_spawn_head + 1) % ACTOR_SPAWN_CAP;
-                g_spawn_count--;
-            }
+            req = g_spawn_head->spawn;
+            if (!--g_spawn_head->spawn.count) pop_card();
             g_spawn_actors--;
         }
         pthread_mutex_unlock(&g_spawn_lock);
@@ -407,4 +493,10 @@ void actor_spawn_tick(Cpu *c, uint64_t sstr_vt) {
             if (spawned) actor_notice_spawned_with(c, req.name, spawned, &req.notice);
         }
     }
+}
+
+void actor_spawn_tick(Cpu *c, uint64_t sstr_vt) {
+    if (pthread_mutex_trylock(&g_dispatch_lock)) return;
+    spawn_update(c, sstr_vt);
+    pthread_mutex_unlock(&g_dispatch_lock);
 }

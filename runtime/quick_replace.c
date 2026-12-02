@@ -2,6 +2,7 @@
 #include <inttypes.h>
 #include "quick_replace.h"
 #include "actor_mgr.h"
+#include "actor_notice.h"
 #include "settings.h"
 #include "quick_drop_action.h"
 #include <stdatomic.h>
@@ -778,15 +779,21 @@ static uint64_t replace_hud(void) {
 }
 
 int rt_quick_replace_toast_begin(Cpu *c) {
-    if (!replace_toast || c->x[0] != replace_toast || replace_category < 0) return -1;
-    int saved = LD8(replace_toast + 0x1a8);
-    ST8(replace_toast + 0x1a8, 1);
-    return saved;
+    int flags = actor_notice_update_begin(c->x[0]);
+    int saved = -1;
+    if (replace_toast && c->x[0] == replace_toast && replace_category >= 0) {
+        saved = LD8(replace_toast + 0x1a8);
+        ST8(replace_toast + 0x1a8, 1);
+    }
+    // The generated begin/end hook transports one int per invocation.
+    return flags ? (flags << 9) | (saved < 0 ? 0x100 : saved) : saved;
 }
 
 void rt_quick_replace_toast_end(uint64_t toast, int saved) {
     if (saved < 0) return;
-    ST8(toast + 0x1a8, saved);
+    if (saved >> 9) actor_notice_update_end(toast, saved >> 9);
+    if (saved & 0x100) return;
+    ST8(toast + 0x1a8, saved & 0xff);
     replace_toast_tick = renderer_present_count();
 }
 

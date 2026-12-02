@@ -4,6 +4,8 @@
 #include "../runtime/quick_replace.c"
 
 void actor_mgr_world_tick(Cpu *cpu) { (void)cpu; }
+int actor_notice_update_begin(uint64_t toast) { (void)toast; return 0; }
+void actor_notice_update_end(uint64_t toast, int flags) { (void)toast; (void)flags; }
 
 
 static void tick_original(Cpu *), fill_original(Cpu *), popup_original(Cpu *), item_popup_original(Cpu *);

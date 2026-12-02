@@ -1706,5 +1706,5 @@ T("Beams of sunlight through trees and openings. Off: no beams.", "Солнеч�
 T("Lamp and torch light", "Свет ламп и факелов")
 T("The light lamps, torches and fires cast around them. Off: the flames still glow, faster at night.", "Свет, который лампы, факелы и костры отбрасывают вокруг. Выкл.: пламя по-прежнему светится, ночью быстрее.")
 T("HUD", "")
-T("Treasure Chest", "Сундук с сокровищами")
 T("Summoning %s", "Призыв: %s")
+T("Deck notifications", "Уведомления колоды")

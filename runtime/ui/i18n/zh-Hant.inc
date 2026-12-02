@@ -1706,5 +1706,5 @@ T("Beams of sunlight through trees and openings. Off: no beams.", "穿過樹木�
 T("Lamp and torch light", "燈與火把的光")
 T("The light lamps, torches and fires cast around them. Off: the flames still glow, faster at night.", "燈、火把和篝火照亮周圍的光。關：火焰仍會發光，夜間更快。")
 T("HUD", "")
-T("Treasure Chest", "寶箱")
 T("Summoning %s", "正在召喚%s")
+T("Deck notifications", "牌組通知")

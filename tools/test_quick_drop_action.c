@@ -1,7 +1,18 @@
 // Mock native functions: verify in-menu deletion, refresh, identity checks
 // and exactly-once dispatch while the D-pad remains held.
 #include <assert.h>
+#ifdef _WIN32
+#include <windows.h>
+#define PROT_NONE 0
+#define PROT_READ 1
+#define PROT_WRITE 2
+static int mprotect(void *address, size_t size, int protection) {
+    DWORD previous;
+    return VirtualProtect(address, size, protection == PROT_NONE ? PAGE_NOACCESS : PAGE_READWRITE, &previous) ? 0 : -1;
+}
+#else
 #include <sys/mman.h>
+#endif
 #include <stdio.h>
 #include "../runtime/quick_drop_action.c"
 
@@ -18,6 +29,7 @@ static int sweeps;
 static int widget_count, widget_cursor;
 static bool sword_special, replace_enabled, replace_owned, replace_modal;
 static bool lookup_ok = true, tag_important, tag_notdrop, trash, equip_ban, event, popup, player_ban;
+static bool mod_equipment;
 static uint64_t inventory[2][2];
 static int counts[2];
 static const uint64_t screen = GUEST_LO + 0x2100000, mgr = GUEST_LO + 0x2200000;
@@ -28,6 +40,11 @@ static const uint64_t player = GUEST_LO + 0x2420000;
 static const uint64_t links = GUEST_LO + 0x2430000, equipment = GUEST_LO + 0x2440000, equipment_vt = GUEST_LO + 0x2450000;
 static const uint64_t equipment_block = GUEST_LO + 0x2460000, player_block = GUEST_LO + 0x2470000;
 static const uint64_t ui_manager = GUEST_LO + 0x2500000, ui_input = GUEST_LO + 0x2570000;
+
+bool actor_catalog_mod_equipment_removable(const char *name, int type) {
+    assert(name[0] && (type == 0 || type == 1 || type == 3));
+    return mod_equipment;
+}
 
 void *hle_alloc(uint64_t size) { assert(size == 0x50); return (void *)(uintptr_t)links; }
 void input_consume_buttons(uint64_t mask) { consumed |= mask; }
@@ -237,6 +254,7 @@ static void setup(void) {
     buttons = 0; depth = discarded = original_calls = tag_calls = lookup_calls = 0;
     sweeps = 0; widget_count = widget_cursor = -1; sword_special = false;
     trash = equip_ban = event = popup = player_ban = tag_important = tag_notdrop = false;
+    mod_equipment = false;
     lookup_ok = true;
     assert(quick_drop_action_init());
 }
@@ -247,10 +265,24 @@ static void request(Cpu *c) {
 }
 static void hidden(void) { /* Requests now execute in the open menu. */ }
 static void reject_case(Cpu *c) { request(c); assert(!pending_drop.item && discarded == 0); }
+static const char *inventory_check(Cpu *c) {
+    const char *reason = NULL;
+    Cpu before = *c;
+    depth = 1;
+    bool allowed = quick_drop_action_inventory_check(c, mgr, item, 0, 0, (char *)(uintptr_t)actor, &reason);
+    assert(depth == 1 && !memcmp(c, &before, sizeof before));
+    depth = 0;
+    assert(!discarded && !actor_drops && !sweeps);
+    return allowed ? NULL : reason;
+}
 
 int main(void) {
+#ifdef _WIN32
+    void *mapped = VirtualAlloc((void *)(uintptr_t)GUEST_LO, 0x4000000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
     void *mapped = mmap((void *)(uintptr_t)GUEST_LO, 0x4000000, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+#endif
     assert(mapped == (void *)(uintptr_t)GUEST_LO);
     g_settings.quick_drop = true;
     g_site.pouch_page_count = 0x7000d970a8ull;
@@ -346,6 +378,30 @@ int main(void) {
     setup(); lookup_ok = false; reject_case(&c); assert(!tag_calls);
     setup(); tag_important = true; reject_case(&c);
     setup(); tag_notdrop = true; reject_case(&c);
+    // Direct inventory deletion does not create a ground actor. Keep world
+    // dropping's restrictions while accepting a live NotDropFromPlayer item.
+    setup(); tag_notdrop = true;
+    assert(!inventory_check(&c)); reject_case(&c);
+    setup(); lookup_ok = false; mod_equipment = true;
+    strcpy((char *)(uintptr_t)actor, "Custom-ActorLinkBlade");
+    assert(!inventory_check(&c) && !tag_calls); reject_case(&c);
+    setup(); lookup_ok = false;
+    assert(!strcmp(inventory_check(&c), "unknown-actor"));
+    setup(); tag_important = mod_equipment = true;
+    assert(!strcmp(inventory_check(&c), "Important-tag"));
+    setup(); mod_equipment = true; lookup_ok = false;
+    strcpy((char *)(uintptr_t)actor, "Weapon_Sword_070");
+    assert(!strcmp(inventory_check(&c), "protected-name"));
+    strcpy((char *)(uintptr_t)actor, "Weapon_Sword_502");
+    assert(!strcmp(inventory_check(&c), "protected-name"));
+    setup(); trash = true; assert(!strcmp(inventory_check(&c), "TrashProhibition"));
+    setup(); equip_ban = true; assert(!strcmp(inventory_check(&c), "ChangeEquipProhibition"));
+    setup(); event = true; assert(!strcmp(inventory_check(&c), "active-event"));
+    setup(); popup = true; assert(!strcmp(inventory_check(&c), "screen-0xb-open"));
+    setup(); player_ban = true; assert(!strcmp(inventory_check(&c), "player-state"));
+    setup(); inventory[0][0] = item + 0x100;
+    assert(!strcmp(inventory_check(&c), "inventory-slot-mismatch"));
+    setup(); ST32(item + 0x20, 0); assert(!strcmp(inventory_check(&c), "invalid-item"));
     setup(); request(&c); Cpu other = c; other.x[0] = screen + 0x10000;
     hidden(); quick_drop_action_close(&other); assert(!discarded && pending_drop.item);
     quick_drop_action_close(&other); assert(LD8(other.x[0] + 0x38e4) == 0);
@@ -546,7 +602,7 @@ int main(void) {
     request(&c); quick_drop_action_close(&c);
     assert(discarded == 1 && !quick_drop_action_enabled());
     replace_enabled = replace_owned = replace_modal = false;
-    puts("quick-drop action tests passed");
+    puts("quick-drop action: world restrictions, direct inventory policy, MOD ActorLink fallback, protected items and native identities passed");
     return 0;
 }
 

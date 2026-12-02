@@ -22,6 +22,8 @@
 #include <string.h>
 
 #include "actor_spawn.h"
+#include "actor_catalog.h"
+#include "actor_id.h"
 #include "control.h"
 #include "cpu.h"
 #include "game_sites.h"
@@ -269,9 +271,12 @@ static const uint8_t *find4(const uint8_t *p, const uint8_t *end, const char *ma
 }
 unsigned char *items_icon(int i, int *w, int *h) {
     const GameItem *it = items_at(i);
-    if (!it) return NULL;
+    return it ? items_actor_icon(it->actor, w, h) : NULL;
+}
+
+unsigned char *items_actor_icon(const char *actor, int *w, int *h) {
     char path[128];
-    snprintf(path, sizeof path, "UI/StockItem/%s.sbitemico", it->actor);
+    snprintf(path, sizeof path, "UI/StockItem/%s.sbitemico", actor);
     size_t zn = 0, n = 0;
     uint8_t *z = fs_game_file(path, &zn), *d = z ? yaz0_unpack(z, zn, &n) : NULL, *out = NULL;
     free(z);
@@ -311,6 +316,7 @@ static pthread_mutex_t g_req_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static uint64_t g_chest_last_ns;
 static int g_chest_made;
+static _Atomic uint64_t g_native_get, g_native_mgr, g_native_sstr;
 
 RT_ON_RESET(items_reset) {  // (what was asked for in the last boot isn't for this one)
     pthread_mutex_lock(&g_req_lock);
@@ -321,6 +327,7 @@ RT_ON_RESET(items_reset) {  // (what was asked for in the last boot isn't for th
     pthread_mutex_unlock(&g_req_lock);
     g_chest_last_ns = 0;
     g_chest_made = 0;
+    g_native_get = g_native_mgr = g_native_sstr = 0;
 }
 
 unsigned items_requested(void) {
@@ -400,6 +407,43 @@ static bool guest_ptr_ok(uint64_t addr, size_t size) {
     return false;
 }
 
+bool items_native_context(uint64_t *manager, uint64_t *safe_string_vtable) {
+    if (!g_native_get || !guest_ptr_ok(g_native_mgr, 8) || !guest_ptr_ok(g_native_sstr, 8)) return false;
+    *manager = LD64(g_native_mgr);
+    *safe_string_vtable = g_native_sstr;
+    return guest_ptr_ok(*manager, 0x45000);
+}
+
+int items_native_give(Cpu *original, const char *actor, int count) {
+    uint64_t mgr, vt;
+    int value = actor && actor_id_valid(actor) ? actor_catalog_equipment_value(actor) : 0;
+    if (!value || count < 1 || count > ITEMS_MAX_EACH ||
+        !items_native_context(&mgr, &vt) || original->sp < 0x100 ||
+        !guest_ptr_ok(original->sp - 0x100, 0x100)) return -1;
+    Cpu call = *original;
+    uint64_t buf = (original->sp - 0x100) & ~15ull;
+    memcpy((void *)(uintptr_t)(buf + 0x20), actor, strlen(actor) + 1);
+    ST64(buf, vt);
+    ST64(buf + 8, buf + 0x20);
+    int added = 0;
+    uint64_t fpcr = rt_get_fpcr(), fpsr = rt_get_fpsr();
+    for (int i = 0; i < count; i++) {
+        int before = pouch_entries(mgr);
+        if (before < 0) break;
+        call = *original;
+        call.sp = buf;
+        call.x[0] = mgr, call.x[1] = buf, call.x[2] = (uint32_t)value, call.x[3] = 0;
+        g_in_give = true;
+        guest_call(&call, g_native_get);
+        g_in_give = false;
+        if (pouch_entries(mgr) != before + 1) break;
+        added++;
+    }
+    rt_set_fpcr(fpcr);
+    rt_set_fpsr(fpsr);
+    return added;
+}
+
 static bool items_is_stackable(const char *actor) {
     if (!actor || !*actor) return false;
     items_count();
@@ -452,6 +496,7 @@ static bool spawn_chest(Cpu *c, const Request *req, uint64_t sstr_vt) {
 // live; the whole guest CPU state is put back afterwards). get: the item get; mgr: where the pause menu data's address
 // is; sstr_vt: sead::SafeString's vtable. The name and its SafeString go on the guest stack below sp.
 void rt_item_tick(Cpu *c, uint64_t get, uint64_t mgr, uint64_t sstr_vt) {
+    g_native_get = get, g_native_mgr = mgr, g_native_sstr = sstr_vt;
     { extern void rt_hearts_tick(Cpu *c); rt_hearts_tick(c); }
     if (g_settings.actor_mgr_port) actor_spawn_tick(c, sstr_vt);
     if (!atomic_load_explicit(&g_pending, memory_order_relaxed)) return;

@@ -1705,5 +1705,5 @@ T("Beams of sunlight through trees and openings. Off: no beams.", "קרני שמ
 T("Lamp and torch light", "אור מנורות ולפידים")
 T("The light lamps, torches and fires cast around them. Off: the flames still glow, faster at night.", "האור שמנורות, לפידים ומדורות מטילים סביבם. כבוי: הלהבות עדיין זוהרות, מהיר יותר בלילה.")
 T("HUD", "")
-T("Treasure Chest", "תיבת אוצר")
 T("Summoning %s", "מזמן את %s")
+T("Deck notifications", "התראות חפיסת הקלפים")

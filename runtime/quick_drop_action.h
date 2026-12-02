@@ -11,6 +11,10 @@ void quick_drop_action_close(Cpu *);
 void quick_drop_action_tick(Cpu *);
 QuickDropResult quick_drop_action_result(void);
 bool quick_drop_action_busy(void);
+// Read-only policy/identity validation for ActorMgr, with the native inventory
+// mutex held. The inventory card owns its separate unequip-and-erase sequence.
+bool quick_drop_action_inventory_check(Cpu *, uint64_t mgr, uint64_t item, int tab, int slot,
+                                      const char *name, const char **reason);
 // Final HID gate, after every injection/retry. Retains analog direction bits;
 // consumes other held buttons until release, even if the setting is disabled.
 uint64_t quick_drop_action_filter_buttons(uint64_t buttons);

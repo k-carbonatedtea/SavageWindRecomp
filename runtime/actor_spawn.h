@@ -2,6 +2,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include "actor_live.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,6 +27,7 @@ typedef struct {
     char text[512];       // optional literal/template; {name}, {actor}, {count}
     char display_name[128]; // optional external name, preferred to the native lookup
     bool muted;
+    ActorNoticeOptions options;
 } ActorSpawnNotice;
 
 typedef struct {
@@ -43,11 +45,14 @@ typedef struct {
 // NULL: queued for the current world. Otherwise a static error string. Acceptance
 // is not a creation result: the native creator can refuse an unavailable actor.
 const char *actor_spawn_submit(const ActorSpawn *req);
+const char *actor_spawn_submit_card(const ActorSpawn *req);
+const char *actor_spawn_submit_action(const ActorLiveCommand *cmd);
 
 // Game-thread helpers, shared with item reward chests. A NULL scale omits @S;
 // unit scale also omits @S; a non-NULL drop adds DropActor. Native rotation is in radians.
 typedef struct Cpu Cpu;
 bool actor_spawn_available(void);
+void actor_spawn_frame(void);  // frame loop; observes menus even while Link's tick is suspended
 bool actor_spawn_native(Cpu *cpu, const char *name, const float position[3], const float rotation[3],
                         const float scale[3], const char *drop, uint64_t safe_string_vtable);
 void actor_spawn_tick(Cpu *cpu, uint64_t safe_string_vtable);

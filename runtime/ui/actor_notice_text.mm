@@ -1,5 +1,5 @@
 #include "../actor_notice_text.h"
-#include "../items.h"
+#include "../actor_catalog.h"
 #include "game_text.h"
 #include "i18n.h"
 
@@ -26,6 +26,10 @@ size_t actor_notice_message_text(uint16_t *out, size_t capacity, const char *mes
     return write_line(out, capacity, message ? message : "");
 }
 
+size_t actor_notice_group_title(uint16_t *out, size_t capacity) {
+    return write_line(out, capacity, tr("Deck notifications"));
+}
+
 size_t actor_notice_strike_text(uint16_t *out, size_t capacity, const char *text, int matched, int hit, int killed) {
     std::string message;
     for (const char *p = text; p && *p;) {
@@ -47,10 +51,12 @@ size_t actor_notice_text_with(uint16_t *out, size_t capacity, const char *actor,
     out[0] = 0;
     if (!actor || !*actor || count < 1 || (notice && notice->muted)) return 0;
 
-    const char *name = notice && notice->display_name[0] ? notice->display_name : items_actor_name(actor);
-    if (!name && !strncmp(actor, "TBox_", 5))
-        name = tr("Treasure Chest");
-    if (!name) name = actor;
+    char chinese_name[256];
+    const char *name = notice && notice->display_name[0] ? notice->display_name : nullptr;
+    if (!name) {
+        actor_catalog_chinese_name(actor, chinese_name);
+        name = chinese_name[0] ? chinese_name : actor;
+    }
     std::string message;
     if (notice && notice->text[0]) {
         // Substitutions append data once: names containing braces or percent

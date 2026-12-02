@@ -1706,5 +1706,5 @@ T("Beams of sunlight through trees and openings. Off: no beams.", "Rayons de sol
 T("Lamp and torch light", "Lumière des lampes et torches")
 T("The light lamps, torches and fires cast around them. Off: the flames still glow, faster at night.", "La lumière que lampes, torches et feux projettent autour d'eux. Non : les flammes brillent toujours, plus rapide la nuit.")
 T("HUD", "ATH")
-T("Treasure Chest", "Coffre au trésor")
 T("Summoning %s", "Invocation de %s")
+T("Deck notifications", "Notifications du paquet de cartes")

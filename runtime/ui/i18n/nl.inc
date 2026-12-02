@@ -1706,5 +1706,5 @@ T("Beams of sunlight through trees and openings. Off: no beams.", "Zonnestralen 
 T("Lamp and torch light", "Licht van lampen en fakkels")
 T("The light lamps, torches and fires cast around them. Off: the flames still glow, faster at night.", "Het licht dat lampen, fakkels en vuren om zich heen werpen. Uit: de vlammen gloeien nog, 's nachts sneller.")
 T("HUD", "")
-T("Treasure Chest", "Schatkist")
 T("Summoning %s", "%s wordt opgeroepen")
+T("Deck notifications", "Kaartstapelmeldingen")

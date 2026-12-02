@@ -24,6 +24,9 @@
     X(dialog_answer)           /* the two-button dialog's answer (u32) */                                              \
     X(pause_state)             /* u32: 0 playing, 2 in the pause menu or the map */                                    \
     X(event_mgr)               /* ksys::evt::Manager *: its active event at +0x1d2b8 */                                \
+    X(event_info_init)         /* native EventFlow info constructor (flow, entry, priority) */                         \
+    X(event_info_destroy)      /* releases the native EventFlow info's owned parameters */                            \
+    X(event_request)           /* manager request wrapper (manager, info, actor, parameters) */                        \
     X(controller_step)         /* float: the controllers' hold counter step (1) */                                     \
     X(frame_loop_interval_ret) /* the frame loop's return address from setting the present interval */                \
     X(title_version_format)    /* "Ver.%s": the title screen's version line */                                         \
@@ -65,6 +68,11 @@
     X(pouch_lock)             /* native recursive inventory mutex */ \
     X(pouch_unlock)           \
     X(pouch_item_remove)      /* remove one unequipped item by actor name */ \
+    X(pouch_unequip)          /* native menu unequip: (manager, page, slot) -> default SafeString * */ \
+    X(pouch_remove_record)    /* exact record: (manager + 0x68, PouchItem *) */ \
+    X(pouch_save_records)     /* native inventory GameData update: (manager, manager + 0x68) */ \
+    X(pouch_rebuild_pages)    /* rebuild inventory page tables after a record change */ \
+    X(pouch_rebuild_heads)    /* rebuild per-type page heads after rebuilding pages */ \
     X(pouch_page_count)       /* entries on an inventory page */ \
     X(pouch_page_item)        /* PouchItem * at a page and slot */ \
     X(pouch_item_type)        /* equipment category from an actor name */ \

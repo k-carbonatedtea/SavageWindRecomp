@@ -1706,5 +1706,5 @@ T("Beams of sunlight through trees and openings. Off: no beams.", "나무와 틈
 T("Lamp and torch light", "등불과 횃불의 빛")
 T("The light lamps, torches and fires cast around them. Off: the flames still glow, faster at night.", "등불, 횃불, 모닥불이 주변에 비추는 빛. 끔: 불꽃은 그대로 빛나며 밤에 더 빠릅니다.")
 T("HUD", "")
-T("Treasure Chest", "보물 상자")
 T("Summoning %s", "%s 소환 중")
+T("Deck notifications", "덱 알림")

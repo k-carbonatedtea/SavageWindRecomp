@@ -21,7 +21,15 @@ static void test_set_fpsr(uint64_t value) { host_fpsr = value; }
 #define rt_set_fpcr test_set_fpcr
 #define rt_set_fpsr test_set_fpsr
 #include "../runtime/actor_spawn.c"
+
+void actor_inventory_tick(Cpu *cpu) { (void)cpu; }
+bool actor_inventory_busy(void) { return false; }
+static bool pending_event;
+bool actor_event_busy(void) { return pending_event; }
 void actor_live_tick(Cpu *cpu, uint64_t vtable, uint64_t player) { (void)cpu; (void)vtable; (void)player; }
+void actor_live_weather_clear(void) {}
+void actor_live_weather_frame(void) {}
+void actor_live_effect_cancel(bool atmosphere, uint64_t token) { (void)atmosphere; (void)token; }
 #undef rt_get_fpcr
 #undef rt_get_fpsr
 #undef rt_set_fpcr
@@ -30,10 +38,23 @@ void actor_live_tick(Cpu *cpu, uint64_t vtable, uint64_t player) { (void)cpu; (v
 GameSites g_site;
 static const uint64_t base = GUEST_LO + 0x3000000;
 static uint64_t now = 1000000000ull, expected_sp;
-static bool title, loading, paused, event;
+static bool title, loading, host_menu, event;
+static unsigned pause_state;  // 2: inventory/map, 4: quick equipment selector.
 static bool camera_ready = true;
 static double camera_yaw;
 static int made, refused, raw_count, strings, world_reads, entry_count, pack_used;
+static int action_count;
+static struct { int spawned; char type; } actions[8];
+void actor_live_execute_card(Cpu *cpu, uint64_t player, const ActorLiveCommand *cmd) {
+    assert(player && !pause_state && !host_menu && !loading && !title && !event);
+    assert(action_count < 8);
+    actions[action_count].spawned = made;
+    actions[action_count++].type = cmd->event ? 'E' : cmd->strike ? 'S' : cmd->weather ? 'W' : 'A';
+    if (cmd->event) pending_event = true;
+    // Guest code can re-enter a hook before this action returns.
+    actor_spawn_tick(cpu, base + 0x5000);
+    actor_mgr_world_tick(cpu);
+}
 static unsigned refusal_pattern;
 static int notice_count;
 static int notice_ticks, notice_clears;
@@ -60,8 +81,9 @@ void *hle_alloc(uint64_t size) {
 bool control_camera_angles(double *yaw, double *pitch) { *yaw = camera_yaw; *pitch = -15; return camera_ready; }
 bool framepace_title_ui(void) { world_reads++; return title; }
 bool framepace_loading_ui(void) { world_reads++; return loading; }
-bool framepace_paused(void) { return paused; }
+bool framepace_paused(void) { return pause_state != 0; }
 bool framepace_in_event(void) { return event; }
+bool menu_is_open(void) { return host_menu; }
 
 void actor_notice_spawned_with(Cpu *c, const char *actor, int count, const ActorSpawnNotice *notice) {
     assert(c->sp == expected_sp + 0x800 && count > 0 && count <= ACTOR_SPAWN_CAP);
@@ -72,7 +94,7 @@ void actor_notice_spawned_with(Cpu *c, const char *actor, int count, const Actor
 }
 
 void actor_notice_tick(Cpu *c) {
-    assert(c->sp == expected_sp + 0x800 && !title && !loading && !paused && !event);
+    assert(c->sp == expected_sp + 0x800 && !title && !loading && !pause_state && !host_menu && !event);
     notice_ticks++;
 }
 
@@ -408,6 +430,76 @@ static void test_spawn_notices(Cpu *cpu) {
     assert(notice_ticks > before_ticks && notice_clears == before_clears + 5);
 }
 
+static void test_mixed_deck(Cpu *cpu) {
+    actor_spawn_reset();
+    made = notice_count = 0;
+    title = loading = event = host_menu = false;
+    pause_state = 0;
+    tick(cpu);
+    ActorSpawn spawn = {.name = "Item_Fruit_A", .scale = {1,1,1}, .count = 6};
+    ActorLiveCommand weather = {.weather=true}, strike = {.strike=true}, fog = {.atmosphere=true};
+    pause_state = 4;
+    actor_spawn_frame();
+    assert(!actor_spawn_submit_card(&spawn));
+    assert(!actor_spawn_submit_action(&weather));
+    assert(!actor_spawn_submit_action(&strike));
+    spawn.count = 1;
+    assert(!actor_spawn_submit_card(&spawn));
+    assert(!actor_spawn_submit_action(&fog));
+    actor_mgr_world_tick(cpu);
+    tick(cpu);
+    assert(!action_count && !made);
+    pause_state = 0;
+    actor_spawn_frame();
+    for (int i = 0; i < 8; i++) { actor_mgr_world_tick(cpu); tick(cpu); }
+    assert(made == 7 && notice_count == 2 && action_count == 3 && !g_spawn_count);
+    assert(actions[0].spawned == 6 && actions[0].type == 'W');
+    assert(actions[1].spawned == 6 && actions[1].type == 'S');
+    assert(actions[2].spawned == 7 && actions[2].type == 'A');
+
+    // Large decks count requests, not the number of Actors within each card.
+    spawn.count = 32;
+    for (int i = 0; i < CARD_QUEUE_CAP; i++) assert(!actor_spawn_submit_card(&spawn));
+    assert(!strcmp(actor_spawn_submit_action(&fog), "Card queue is full"));
+    actor_spawn_reset();
+    tick(cpu);
+    assert(!actor_spawn_submit_action(&strike));
+    loading = true;
+    actor_spawn_frame();
+    loading = false;
+    actor_mgr_world_tick(cpu); // Manager may run before Link validates the new world.
+    tick(cpu);
+    assert(action_count == 3 && !g_spawn_count);
+}
+
+static void test_event_fifo(Cpu *cpu) {
+    actor_spawn_reset();
+    made = action_count = 0;
+    title = loading = event = host_menu = pending_event = false;
+    pause_state = 0;
+    tick(cpu);
+    ActorLiveCommand request = {.event=true}, weather = {.weather=true};
+    ActorSpawn spawn = {.name="Item_Fruit_A",.scale={1,1,1},.count=1};
+    assert(!actor_spawn_submit_action(&request));
+    assert(!actor_spawn_submit_action(&weather));
+    assert(!actor_spawn_submit_card(&spawn));
+    actor_mgr_world_tick(cpu);
+    tick(cpu);
+    assert(action_count == 1 && actions[0].type == 'E' && !made && g_spawn_count == 2);
+    actor_mgr_world_tick(cpu);
+    tick(cpu);
+    assert(action_count == 1 && !made && g_spawn_count == 2);
+    pending_event = false;
+    event = true;
+    actor_mgr_world_tick(cpu);
+    tick(cpu);
+    assert(action_count == 1 && !made && g_spawn_count == 2);
+    event = false;
+    actor_mgr_world_tick(cpu);
+    tick(cpu);
+    assert(action_count == 2 && actions[1].type == 'W' && made == 1 && !g_spawn_count);
+}
+
 int main(void) {
 #ifdef _WIN32
     void *mem = VirtualAlloc((void *)(uintptr_t)base, 0x40000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -469,15 +561,31 @@ int main(void) {
     strcpy(second.name, "Mod_Custom_Actor");
     second.relative = false;
     second.count = 1;
-    assert(!actor_spawn_submit(&second));
-    paused = true;
+    pause_state = 2;
+    actor_spawn_frame();
     now += 60000000000ull;
     int before_paused_notice_ticks = notice_ticks;
+    // Link's update can be suspended for the entire time in the inventory.
+    // A packet sent *during* the pause must queue behind the unfinished one.
+    actor_spawn_frame();
+    assert(!actor_spawn_submit(&second));
+    ST64(base + 0x1060, 0);  // A menu may leave no currently published Link.
     tick(&cpu);
     assert(made == 4 && g_spawn_actors == 3);  // accepted work survives a long pause
     assert(notice_ticks == before_paused_notice_ticks);
-    paused = false;
+    pause_state = 4;
+    actor_spawn_frame();
+    tick(&cpu);
+    assert(made == 4 && g_spawn_actors == 3);
+    host_menu = true;
+    pause_state = 0;
+    actor_spawn_frame();
+    tick(&cpu);
+    assert(made == 4 && g_spawn_actors == 3);
+    host_menu = false;
+    ST64(base + 0x1060, base + 0x7000);
     event = true;
+    actor_spawn_frame();
     tick(&cpu);
     assert(made == 4 && g_spawn_actors == 3);
     assert(notice_ticks == before_paused_notice_ticks);
@@ -508,6 +616,29 @@ int main(void) {
     assert(g_spawn_actors == 0 && actor_spawn_submit(&second));
     loading = false;
     tick(&cpu);
+    // Loading may start and finish without a single Link update. Even if the
+    // game reuses Link's address, the old queue belongs to the previous world.
+    for (int i = 0; i < 2; i++) {
+        now += 30000000000ull;
+        if (i == 0) {
+            pause_state = 4;
+            actor_spawn_frame();
+        } else {
+            host_menu = true;  // F1 can stop guest frames altogether.
+        }
+        assert(!actor_spawn_submit(&second));
+        pause_state = 0;
+        host_menu = false;
+        loading = i == 0;
+        title = i == 1;
+        actor_spawn_frame();
+        assert(actor_spawn_submit(&second));
+        title = loading = false;
+        actor_spawn_frame();
+        assert(actor_spawn_submit(&second));
+        tick(&cpu);
+        assert(made == 8 && notice_count == 2);
+    }
     now += 1000000001ull;
     assert(actor_spawn_submit(&second));  // stale admission snapshot
     tick(&cpu);
@@ -720,6 +851,8 @@ int main(void) {
     equipment_scale(&cpu, native_scale, reboot_scaled);
     test_large_parameter_pack(&cpu);
     test_spawn_notices(&cpu);
+    test_mixed_deck(&cpu);
+    test_event_fifo(&cpu);
     puts("actor spawn: typed native ABI, exact pack limits, persistent keys/names, unit and equipment scale, front placement, FIFO, CPU/SP/FP, pause, scenes, reset, chests and packet success notices passed");
     return 0;
 }

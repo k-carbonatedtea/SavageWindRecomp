@@ -20,9 +20,48 @@
 
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond); exit(1); } } while (0)
 static atomic_int submitted;
+static atomic_bool catalog_ready;
+bool fs_game_files_open(void) { return atomic_load(&catalog_ready); }
+int actor_inventory_category(const char *key) {
+    static const char *const keys[] = {"weapon", "bow", "shield", "sword", "lsword", "spear", "equipment"};
+    for (int i = 0; i < INVENTORY_CATEGORY_COUNT; i++) if (!strcmp(key, keys[i])) return i;
+    return -1;
+}
 static ActorLiveCommand last_live;
+static atomic_int event_requests;
+bool actor_event_available(void) { return true; }
+const char *actor_event_validate(const char *flow, const char *entry) {
+    return !strcmp(flow, "Synthetic_Event") && !strcmp(entry, "Synthetic_Entry") ? NULL : "invalid event flow or entry";
+}
 static int weather_requests;
 static int atmosphere_requests;
+static atomic_int timed_requests;
+static atomic_int external_requests;
+static atomic_int effect_registrations, effect_queries, effect_ends;
+const char *actor_live_effect_register(const ActorLiveCommand *cmd) {
+    if (cmd->effect_token) {
+        CHECK(cmd->effect_token == UINT64_MAX || cmd->effect_token == 123);
+        CHECK(!cmd->effect_seconds && !cmd->finish_notice[0]);
+        atomic_fetch_add(&effect_registrations, 1);
+    }
+    return NULL;
+}
+void actor_live_effect_cancel(bool atmosphere, uint64_t token) { (void)atmosphere; (void)token; }
+const char *actor_live_effect_status(bool atmosphere, uint64_t token, char **reply) {
+    CHECK(token == UINT64_MAX && atmosphere);
+    atomic_fetch_add(&effect_queries, 1);
+    *reply = strdup("{\"state\":\"active\",\"started\":true,\"elapsed_ms\":1234}\n");
+    return NULL;
+}
+const char *actor_live_effect_end(bool atmosphere, uint64_t token, const char *notice, char **reply) {
+    CHECK(token == UINT64_MAX && atmosphere);
+    CHECK(!strcmp(notice, "finish %n"));
+    atomic_fetch_add(&effect_ends, 1);
+    *reply = strdup("{\"expired\":true}\n");
+    return NULL;
+}
+static atomic_int inventory_requests;
+static atomic_int queued_cards;
 static const char *const atmosphere_keys[] = {"region", "sand_dust", "dense_fog", "heat_haze"};
 int region_atmosphere_find(const char *key) {
     for (int i = 0; i < 4; i++) if (!strcmp(key, atmosphere_keys[i])) return i;
@@ -34,7 +73,83 @@ int weather_find(const char *key) {
     for (int i = 0; i < 12; i++) if (!strcmp(key, weather_keys[i])) return i;
     return -1;
 }
+const char *actor_spawn_submit_action(const ActorLiveCommand *cmd) {
+    if (cmd->effect_token) {
+        int index = atomic_fetch_add(&external_requests, 1);
+        CHECK(index == 0 ? cmd->weather : cmd->atmosphere);
+        CHECK(cmd->effect_token == (index == 0 ? UINT64_MAX : 123));
+        CHECK(!cmd->effect_seconds && !cmd->finish_notice[0]);
+        CHECK(!strcmp(cmd->notice, "external start"));
+        CHECK(cmd->notice_options.group == 42 && cmd->notice_options.silent);
+        return NULL;
+    }
+    if (cmd->inventory) {
+        int index = atomic_fetch_add(&inventory_requests, 1);
+        CHECK(cmd->notice_options.group == 44 && cmd->notice_options.silent);
+        CHECK(cmd->inventory_command.count == (index ? 1 : 3));
+        CHECK(cmd->inventory_command.remove == (index != 0));
+        CHECK(cmd->inventory_command.selector == index);
+        if (!index) {
+            CHECK(!strcmp(cmd->inventory_command.actor, "Weapon_Sword_Fixture"));
+            CHECK(!strcmp(cmd->inventory_command.display_name, "ASCII Chinese label"));
+            CHECK(!strcmp(cmd->notice, "{name}/{actor}"));
+        }
+        else CHECK(cmd->inventory_command.category == INVENTORY_WEAPON);
+        if (index == 2) CHECK(cmd->inventory_command.slot == 2);
+        return NULL;
+    }
+    if (cmd->event) {
+        CHECK(!strcmp(cmd->event_flow, "Synthetic_Event") && !strcmp(cmd->event_entry, "Synthetic_Entry"));
+        CHECK(cmd->notice_options.group == 43 && cmd->notice_options.silent && cmd->notice_options.duration_ms == 1500);
+        CHECK(!strcmp(cmd->notice, "event %n"));
+        atomic_fetch_add(&event_requests, 1);
+        return NULL;
+    }
+    if (cmd->effect_seconds) {
+        int index = atomic_fetch_add(&timed_requests, 1);
+        CHECK(cmd->effect_seconds == (index ? 60 : 30));
+        CHECK(index ? cmd->atmosphere : cmd->weather);
+        CHECK(!strcmp(cmd->notice, "start") && !strcmp(cmd->finish_notice, "finish %n"));
+        CHECK(cmd->notice_options.group == 42 && cmd->notice_options.silent);
+        return NULL;
+    }
+    int index = atomic_fetch_add(&queued_cards, 1);
+    if (index > 7) {
+        CHECK(cmd->notice_options.group == 42 && cmd->notice_options.silent);
+        if (index == 8) CHECK(cmd->strike && cmd->notice_options.duration_ms == 0);
+        else if (index == 9) CHECK(cmd->weather && cmd->notice_options.duration_ms == 500);
+        else CHECK(index == 10 && cmd->atmosphere && cmd->notice_options.duration_ms == 15000);
+        return NULL;
+    }
+    CHECK(!cmd->notice_options.group && !cmd->notice_options.silent && !cmd->notice_options.duration_ms);
+    if (index == 0)
+        CHECK(cmd->strike && !cmd->defeat && cmd->radius == 12.5f && cmd->damage == 99 && !strcmp(cmd->notice, "{hit}"));
+    else if (index == 2)
+        CHECK(cmd->weather && cmd->weather_setting == weather_find("rain") && !strcmp(cmd->notice, "one two"));
+    else if (index == 3) {
+        CHECK(cmd->weather && cmd->weather_setting == weather_find("clear"));
+        return "queue is full";
+    } else if (index == 4)
+        CHECK(cmd->atmosphere && cmd->atmosphere_setting == region_atmosphere_find("dense_fog") && !cmd->notice[0]);
+    else {
+        CHECK(index == 5 && cmd->strike && cmd->defeat && cmd->radius == 20 && !cmd->notice[0]);
+    }
+    return NULL;
+}
+const char *actor_spawn_submit_card(const ActorSpawn *req) {
+    int index = atomic_fetch_add(&queued_cards, 1);
+    CHECK(!strcmp(req->name, "DeckChest") && req->count == 32);
+    if (index == 7) CHECK(req->notice.options.group == UINT64_MAX && !req->notice.options.silent && req->notice.options.duration_ms == 15000);
+    else {
+        CHECK(index == 1 || index == 6);
+        CHECK(!req->notice.options.group && !req->notice.options.silent && !req->notice.options.duration_ms);
+    }
+    CHECK(req->front && req->relative && req->param_count == 1);
+    CHECK(!strcmp(req->params[0].key, "DropActor") && !strcmp(req->params[0].value.string, "Apple"));
+    return NULL;
+}
 const char *actor_live_submit(const ActorLiveCommand *cmd, uint64_t *ticket) {
+    CHECK(!cmd->notice_options.group && !cmd->notice_options.silent && !cmd->notice_options.duration_ms);
     last_live = *cmd;
     *ticket = 42;
     return NULL;
@@ -42,6 +157,11 @@ const char *actor_live_submit(const ActorLiveCommand *cmd, uint64_t *ticket) {
 bool actor_live_poll(uint64_t ticket, char **reply, const char **error) {
     CHECK(ticket == 42);
     (void)error;
+    if (last_live.effect_token) {
+        CHECK(last_live.weather && last_live.effect_token == 123 && !last_live.effect_seconds);
+        *reply = strdup("{\"weather\":\"rain\",\"status\":\"applied\"}\n");
+        return true;
+    }
     if (last_live.atmosphere) {
         CHECK(last_live.atmosphere_setting == atmosphere_requests % 4);
         CHECK(!strcmp(last_live.notice, atmosphere_requests < 4 ? "weather %n" : ""));
@@ -63,12 +183,31 @@ bool actor_live_poll(uint64_t ticket, char **reply, const char **error) {
     return true;
 }
 void actor_live_cancel(uint64_t ticket) { CHECK(ticket == 42); }
+const char *actor_icon_reply(const char *id, char **out, size_t *length) {
+    CHECK(!strcmp(id, "Test"));
+    const char image[] = "ICON 1 rgba 1 1 4\n\0\x80\x00\xff";
+    *length = sizeof image - 1;
+    *out = malloc(*length);
+    memcpy(*out, image, *length);
+    return NULL;
+}
 const char *actor_catalog_category(int category) { CHECK(category == ACTORCAT_SWORD); return "sword"; }
 const char *actor_catalog_page(unsigned generation, int offset, int limit, ActorCatalogEntry *rows, ActorCatalogPage *page) {
     CHECK(!generation && !offset && limit == ACTOR_CATALOG_PAGE_MAX);
     *page = (ActorCatalogPage){.generation=5, .total=1, .count=1, .next=-1};
     rows[0] = (ActorCatalogEntry){.actor="Test", .name="a\"b", .category=ACTORCAT_SWORD};
     return NULL;
+}
+const char *actor_catalog_page_version(int version, unsigned generation, int offset, int limit,
+                                      ActorCatalogEntry *rows, ActorCatalogPage *page) {
+    CHECK(version == 1 || version == 2);
+    const char *error = actor_catalog_page(generation, offset, limit, rows, page);
+    strcpy(page->language, "CNzh");
+    strcpy(rows[0].original_name, "Original");
+    strcpy(rows[0].chinese_name, "Chinese");
+    rows[0].name_source = ACTOR_NAME_MOD;
+    rows[0].mod = true;
+    return error;
 }
 static const char request[] = "SPAWN 1 Synthetic_1 relative 0.25 -2 3 45 90 -180 1 0.5 2 32\r\n";
 static const char refused[] = "SPAWN 1 Synthetic_1 world 0 0 0 0 0 0 1 1 1 1\n";
@@ -88,7 +227,7 @@ const char *actor_spawn_submit(const ActorSpawn *r) {
             CHECK(r->params[i].type == ACTOR_PARAM_BOOL && r->params[i].value.boolean);
         return NULL;
     }
-    if (!strcmp(r->name, "Synthetic_Wide")) {
+    if (!strcmp(r->name, "Synthetic-Wide")) {
         CHECK(r->param_count == 11 && r->count == 1);
         CHECK(!strcmp(r->params[0].value.string, "FireArrow"));
         CHECK(!strcmp(r->params[1].value.string, "Weapon_Bow_035"));
@@ -171,6 +310,7 @@ static void expect_line(LocalSocket s, const char *expected) {
         CHECK(recv(s, line + i, 1, 0) == 1);
         if (line[i] == '\n') {
             line[i + 1] = 0;
+            if (strcmp(line, expected)) fprintf(stderr, "expected: %sreceived: %s", expected, line);
             CHECK(!strcmp(line, expected));
             return;
         }
@@ -217,9 +357,30 @@ int main(int argc, char **argv) {
     CHECK(actor_mgr_start(port));
 
     LocalSocket live = connect_client(port);
-    const char live_commands[] = "CATALOG 1 0 0\nSCAN 1 12.5\nSTRIKE 1 12.5 99 @notice=%7Bcount%7D\n";
+    send_bytes(live, "STATUS 1\n", 9);
+    expect_line(live, "ACTORMGR 1\n");
+    close_socket(live);
+    live = connect_client(port);
+    send_bytes(live, "STATUS 2\n", 9);
+    expect_line(live, "ACTORMGR 2 0\n");
+    close_socket(live);
+    atomic_store(&catalog_ready, true);
+    live = connect_client(port);
+    send_bytes(live, "STATUS 2\n", 9);
+    expect_line(live, "ACTORMGR 2 1\n");
+    close_socket(live);
+    live = connect_client(port);
+    send_bytes(live, "ICON 1 Test\n", 12);
+    expect_line(live, "ICON 1 rgba 1 1 4\n");
+    unsigned char pixel[4];
+    for (int i = 0; i < 4; i++) CHECK(recv(live, (char *)pixel + i, 1, 0) == 1);
+    CHECK(!memcmp(pixel, "\0\x80\0\xff", 4));
+    close_socket(live);
+    live = connect_client(port);
+    const char live_commands[] = "CATALOG 1 0 0\nCATALOG 2 0 0\nSCAN 1 12.5\nSTRIKE 1 12.5 99 @notice=%7Bcount%7D\n";
     send_bytes(live, live_commands, strlen(live_commands));
     expect_line(live, "{\"generation\":5,\"total\":1,\"items\":[{\"category\":\"sword\",\"actor\":\"Test\",\"name\":\"a\\\"b\"}]}\n");
+    expect_line(live, "{\"generation\":5,\"total\":1,\"authoritative\":true,\"language\":\"CNzh\",\"items\":[{\"category\":\"sword\",\"actor\":\"Test\",\"name\":\"a\\\"b\",\"chinese_name\":\"Chinese\",\"original_name\":\"Original\",\"name_source\":\"mod\",\"source\":\"mod\"}]}\n");
     expect_line(live, "[]\n");
     expect_line(live, "{\"matched\":1,\"hit\":1,\"killed\":1}\n");
     close_socket(live);
@@ -243,6 +404,80 @@ int main(int argc, char **argv) {
     CHECK(atmosphere_requests == 8);
     close_socket(live);
 
+    LocalSocket events = connect_client(port);
+    const char named_event[] = "QUEUE 2 43 0 1500 EVENT 1 Synthetic_Event Synthetic_Entry @notice=event%20%25n\n";
+    send_bytes(events, named_event, sizeof named_event - 1);
+    expect_line(events, "QUEUED\n");
+    CHECK(atomic_load(&event_requests) == 1);
+    close_socket(events);
+
+    LocalSocket inventory = connect_client(port);
+    const char inventory_cards[] = "QUEUE 2 44 0 1500 INVENTORY 1 add actor Weapon_Sword_Fixture 3 @name=ASCII%20Chinese%20label @notice=%7Bname%7D/%7Bactor%7D\n"
+        "QUEUE 2 44 0 1500 INVENTORY 1 remove random weapon 1\n"
+        "QUEUE 2 44 0 1500 INVENTORY 1 remove slot weapon:2 1\n"
+        "QUEUE 2 44 0 1500 INVENTORY 1 remove equipped weapon 1 @notice=removed%20%7Bname%7D\n";
+    send_bytes(inventory, inventory_cards, sizeof inventory_cards - 1);
+    for (int i = 0; i < 4; i++) expect_line(inventory, "QUEUED\n");
+    CHECK(atomic_load(&inventory_requests) == 4);
+    close_socket(inventory);
+
+    LocalSocket cards = connect_client(port);
+    static const char chest_card[] = "QUEUE 1 SPAWN 2 DeckChest front 0 0.2 3 0 0 0 1 1 1 32 DropActor=string:Apple";
+    char deck[512];
+    snprintf(deck, sizeof deck, "QUEUE 1 STRIKE 1 12.5 99 @notice=%%7Bhit%%7D\n%s\n"
+             "QUEUE 1 WEATHER 1 rain @notice=one%%20two\nQUEUE 1 WEATHER 1 clear\n"
+             "QUEUE 1 ATMOSPHERE 1 dense_fog\nQUEUE 1 STRIKE 1 20 defeat\n", chest_card);
+    send_bytes(cards, deck, strlen(deck));
+    for (int i = 0; i < 6; i++) expect_line(cards, i == 3 ? "ERROR queue is full\n" : "QUEUED\n");
+    // A 4096-byte legacy command still fits when wrapped as a deck card.
+    char max_card[sizeof("QUEUE 1 ") - 1 + 4096 + 1];
+    memset(max_card, ' ', sizeof max_card);
+    memcpy(max_card, chest_card, sizeof chest_card - 1);
+    max_card[sizeof max_card - 1] = '\n';
+    send_bytes(cards, max_card, sizeof max_card);
+    expect_line(cards, "QUEUED\n");
+    max_card[sizeof max_card - 1] = ' ';
+    send_bytes(cards, max_card, sizeof max_card);
+    expect_line(cards, "ERROR line exceeds 4096 bytes\n");
+    close_socket(cards);
+    CHECK(atomic_load(&queued_cards) == 7);
+
+    cards = connect_client(port);
+    static const char longest_header[] = "QUEUE 2 18446744073709551615 1 15000 ";
+    send_bytes(cards, longest_header, sizeof longest_header - 1);
+    max_card[sizeof max_card - 1] = '\n';
+    send_bytes(cards, max_card + 8, sizeof max_card - 8);
+    expect_line(cards, "QUEUED\n");
+    const char grouped[] = "QUEUE 2 42 0 0 STRIKE 1 20 defeat\n"
+                           "QUEUE 2 42 0 500 WEATHER 1 rain\n"
+                           "QUEUE 2 42 0 15000 ATMOSPHERE 1 dense_fog\n";
+    send_bytes(cards, grouped, sizeof grouped - 1);
+    for (int i = 0; i < 3; i++) expect_line(cards, "QUEUED\n");
+    const char timed[] = "QUEUE 2 42 0 0 WEATHER 2 rain 30 @notice=start @finish=finish%20%25n\n"
+                         "QUEUE 2 42 0 0 ATMOSPHERE 2 dense_fog 60 @finish=finish%20%25n @notice=start\n";
+    send_bytes(cards, timed, sizeof timed - 1);
+    for (int i = 0; i < 2; i++) expect_line(cards, "QUEUED\n");
+    CHECK(atomic_load(&timed_requests) == 2);
+    const char external[] = "QUEUE 2 42 0 0 WEATHER 3 rain 18446744073709551615 @notice=external%20start\n"
+        "QUEUE 2 42 0 0 ATMOSPHERE 3 dense_fog 123 @notice=external%20start\n"
+        "WEATHER 3 rain 123\n"
+        "EFFECT 1 atmosphere 18446744073709551615\n"
+        "ATMOSPHERE_END 1 18446744073709551615 @notice=finish%20%25n\n";
+    send_bytes(cards, external, sizeof external - 1);
+    expect_line(cards, "QUEUED\n");
+    expect_line(cards, "QUEUED\n");
+    expect_line(cards, "{\"weather\":\"rain\",\"status\":\"applied\"}\n");
+    expect_line(cards, "{\"state\":\"active\",\"started\":true,\"elapsed_ms\":1234}\n");
+    expect_line(cards, "{\"expired\":true}\n");
+    CHECK(atomic_load(&external_requests) == 2 && atomic_load(&effect_registrations) == 3);
+    CHECK(atomic_load(&effect_queries) == 1 && atomic_load(&effect_ends) == 1);
+    send_bytes(cards, "QUEUE 2 1 1 0 ", sizeof("QUEUE 2 1 1 0 ") - 1);
+    max_card[sizeof max_card - 1] = ' ';
+    send_bytes(cards, max_card + 8, sizeof max_card - 8);
+    expect_line(cards, "ERROR line exceeds 4096 bytes\n");
+    close_socket(cards);
+    CHECK(atomic_load(&queued_cards) == 11);
+
     LocalSocket partial = connect_client(port);
     send_bytes(partial, request, 16);
     LocalSocket pipeline = connect_client(port);
@@ -264,7 +499,7 @@ int main(int argc, char **argv) {
         "A=bool:true B=bool:true C=bool:true D=bool:true E=bool:true F=bool:true G=bool:true H=bool:true "
         "I=bool:true J=bool:true K=bool:true L=bool:true M=bool:true N=bool:true O=bool:true P=bool:true "
         "@notice=%7Bname%7D%20%7Bactor%7D%20%7Bcount%7D%20%25n @name=%E4%B8%AD%E6%96%87 @mute=false\n";
-    static const char wide_request[] = "SPAWN 2 Synthetic_Wide relative 0 0 0 0 0 0 1 1 1 1 "
+    static const char wide_request[] = "SPAWN 2 Synthetic-Wide relative 0 0 0 0 0 0 1 1 1 1 "
         "Arrow=string:FireArrow Bow=string:Weapon_Bow_035 Pipe=string:BokoblinPipe A=bool:true B=bool:false "
         "C=i32:5 D=i32:6 E=i32:7 F=float:8.5 G=float:9.5 H=float:10.5\n";
     static const char mute_request[] = "SPAWN 3 Synthetic_Muted relative 0 0 0 0 0 0 1 1 1 1 @mute=true\n";
@@ -297,7 +532,44 @@ int main(int argc, char **argv) {
     CHECK(atomic_load(&submitted) == accepted);
 
     static const struct { const char *bad, *error; } cases[] = {
-        {"WEATHER 2 clear\n", "ERROR expected command version 1\n"},
+        {"WEATHER 3 rain\n", "ERROR expected WEATHER/ATMOSPHERE 3 key token [@notice=text]\n"},
+        {"WEATHER 3 rain 0\n", "ERROR invalid effect token\n"},
+        {"ATMOSPHERE 3 dense_fog 18446744073709551616\n", "ERROR invalid effect token\n"},
+        {"WEATHER 3 rain -1\n", "ERROR invalid effect token\n"},
+        {"WEATHER 3 rain 1 @finish=finished\n", "ERROR expected @notice=text\n"},
+        {"EFFECT 1 cloud 123\n", "ERROR expected EFFECT 1 weather|atmosphere token\n"},
+        {"EFFECT 1 weather 0\n", "ERROR invalid effect token\n"},
+        {"WEATHER_END 1 0\n", "ERROR invalid effect token\n"},
+        {"WEATHER_END 1 123 @notice=%00\n", "ERROR string cannot contain NUL\n"},
+        {"QUEUE 1 WEATHER_END 1 123\n", "ERROR expected queued SPAWN, STRIKE, WEATHER, ATMOSPHERE, INVENTORY or EVENT\n"},
+        {"QUEUE 1 INVENTORY 1 add actor Test 1 @name=one @name=two\n", "ERROR expected unique @notice=text or @name=text\n"},
+        {"QUEUE 1 INVENTORY 1 add actor Test 1 @name=%00\n", "ERROR string cannot contain NUL\n"},
+        {"QUEUE 1 INVENTORY 1 add actor Test 1 @notice=one @notice=two\n", "ERROR expected unique @notice=text or @name=text\n"},
+        {"QUEUE 1 EVENT 1 Synthetic_Event\n", "ERROR expected EVENT 1 flow entry [@notice=text]\n"},
+        {"QUEUE 1 EVENT 1 ../bad Synthetic_Entry\n", "ERROR invalid event flow or entry\n"},
+        {"QUEUE 1 EVENT 1 Synthetic_Event Synthetic_Entry @notice=%00\n", "ERROR string cannot contain NUL\n"},
+        {"QUEUE 3 STRIKE 1 1 defeat\n", "ERROR expected QUEUE version 1 or 2\n"},
+        {"QUEUE 2 STRIKE 1 1 defeat\n", "ERROR invalid notification group\n"},
+        {"QUEUE 2 0 0 0 WEATHER 1 rain\n", "ERROR invalid notification group\n"},
+        {"QUEUE 2 18446744073709551616 1 0 WEATHER 1 rain\n", "ERROR invalid notification group\n"},
+        {"QUEUE 2 12 2 0 WEATHER 1 rain\n", "ERROR notification sound must be 0 or 1\n"},
+        {"QUEUE 2 12 0 499 WEATHER 1 rain\n", "ERROR notification duration must be 0 or 500..15000 ms\n"},
+        {"QUEUE 2 12 0 15001 WEATHER 1 rain\n", "ERROR notification duration must be 0 or 500..15000 ms\n"},
+        {"QUEUE 2 12 0 -1 WEATHER 1 rain\n", "ERROR notification duration must be 0 or 500..15000 ms\n"},
+        {"QUEUE 2 12 0 1500 SCAN 1 5\n", "ERROR expected queued SPAWN, STRIKE, WEATHER, ATMOSPHERE, INVENTORY or EVENT\n"},
+        {"QUEUE 1 SCAN 1 5\n", "ERROR expected queued SPAWN, STRIKE, WEATHER, ATMOSPHERE, INVENTORY or EVENT\n"},
+        {"QUEUE 1 CATALOG 1 0 0\n", "ERROR expected queued SPAWN, STRIKE, WEATHER, ATMOSPHERE, INVENTORY or EVENT\n"},
+        {"QUEUE 1 WEATHER 1 mist\n", "ERROR unknown weather key\n"},
+        {"QUEUE 1 ATMOSPHERE 1 dense_fog @notice=%00\n", "ERROR string cannot contain NUL\n"},
+        {"QUEUE 1 STRIKE 1 4 0\n", "ERROR damage must be a positive integer\n"},
+        {"QUEUE 1 SPAWN 1 A world 0 0 0 0 0 0 1 1 1 33\n", "ERROR count must be 1..32\n"},
+        {"WEATHER 2 clear\n", "ERROR expected WEATHER/ATMOSPHERE 2 key seconds [@notice=text] [@finish=text]\n"},
+        {"WEATHER 2 clear 0\n", "ERROR effect duration must be 1..86400 seconds\n"},
+        {"WEATHER 2 clear 86401\n", "ERROR effect duration must be 1..86400 seconds\n"},
+        {"WEATHER 2 clear -1\n", "ERROR effect duration must be 1..86400 seconds\n"},
+        {"WEATHER 2 clear 1.5\n", "ERROR effect duration must be 1..86400 seconds\n"},
+        {"WEATHER 2 clear 30 @finish=%00\n", "ERROR string cannot contain NUL\n"},
+        {"WEATHER 2 clear 30 @notice=a @notice=b\n", "ERROR expected unique @notice=text or @finish=text\n"},
         {"WEATHER 1\n", "ERROR expected command version 1\n"},
         {"WEATHER 1 CLEAR\n", "ERROR unknown weather key\n"},
         {"WEATHER 1 3\n", "ERROR unknown weather key\n"},
@@ -305,7 +577,7 @@ int main(int argc, char **argv) {
         {"WEATHER 1 clear @notice=a extra\n", "ERROR expected WEATHER 1 key [@notice=text]\n"},
         {"WEATHER 1 clear @notice=%00\n", "ERROR string cannot contain NUL\n"},
         {"WEATHER 1 clear @notice=%ED%A0%80\n", "ERROR invalid UTF-8 string\n"},
-        {"ATMOSPHERE 2 region\n", "ERROR expected command version 1\n"},
+        {"ATMOSPHERE 2 region\n", "ERROR expected WEATHER/ATMOSPHERE 2 key seconds [@notice=text] [@finish=text]\n"},
         {"ATMOSPHERE 1 rain\n", "ERROR unknown regional atmosphere key\n"},
         {"ATMOSPHERE 1 DENSE_FOG\n", "ERROR unknown regional atmosphere key\n"},
         {"ATMOSPHERE 1 heat_haze @name=test\n", "ERROR expected @notice=text\n"},

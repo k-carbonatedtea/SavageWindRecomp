@@ -36,6 +36,7 @@
 #include "../music_volume.h"
 #include "archive.h"
 #include "fs_layout.h"
+#include "game_files.h"
 #include "save_profiles.h"
 #include "../mods.h"
 #include "../perfcount.h"
@@ -2054,6 +2055,47 @@ uint8_t *fs_game_file(const char *path, size_t *out_n) {
     }
     pthread_mutex_unlock(&game_file_lock);
     return d;
+}
+
+uint8_t *fs_effective_game_file(const char *path, size_t *out_n, bool *is_mod) {
+    RomImage *m = &images[0];
+    uint8_t *data = NULL;
+    if (is_mod) *is_mod = false;
+    pthread_mutex_lock(&game_file_lock);
+    for (int i = 0; fs_game_files_open() && i < m->rom_nfiles; i++) {
+        if (strcmp(m->rom_files[i].path, path)) continue;
+        // Read the patched header/table, rather than resolving mods again: these offsets also cover newly
+        // added files, redirected files and in-memory patches, exactly as the mounted image serves them.
+        uint64_t header[10], range[2];
+        if (romfs_read(m, (uint8_t *)header, sizeof header, 0) != sizeof header ||
+            romfs_read(m, (uint8_t *)range, sizeof range, header[7] + m->rom_files[i].meta + 8) != sizeof range)
+            break;
+        uint64_t off = m->rom_data_off + range[0], size = range[1];
+        if (size > SIZE_MAX) break;
+        data = malloc(size ? (size_t)size : 1);
+        if (!data || romfs_read(m, data, size, off) != (ssize_t)size) { free(data); data = NULL; break; }
+        *out_n = (size_t)size;
+        if (is_mod)
+            for (int k = 0; k < m->ov_n; k++)
+                if (m->ov[k].start == off) { *is_mod = m->ov[k].path != NULL; break; }
+        break;
+    }
+    pthread_mutex_unlock(&game_file_lock);
+    return data;
+}
+
+bool fs_effective_game_paths(const char *prefix, const char *suffix,
+                             bool (*fn)(void *ctx, const char *path), void *ctx) {
+    size_t pn = strlen(prefix), sn = strlen(suffix);
+    pthread_mutex_lock(&game_file_lock);
+    bool ok = fs_game_files_open();
+    for (int i = 0; ok && i < images[0].rom_nfiles; i++) {
+        const char *path = images[0].rom_files[i].path;
+        size_t n = strlen(path);
+        if (n >= pn + sn && !strncmp(path, prefix, pn) && !strcmp(path + n - sn, suffix)) ok = fn(ctx, path);
+    }
+    pthread_mutex_unlock(&game_file_lock);
+    return ok;
 }
 
 // Path of the file of image m containing image offset `off` (NULL if none).

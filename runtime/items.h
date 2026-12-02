@@ -4,6 +4,7 @@
 // (tools/patches.py _item_tick).
 #pragma once
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -41,6 +42,10 @@ const GameItem *items_at(int i);
 // search is typed on a controller's ASCII keyboard, which has no IME, so a Chinese name needs the reading)
 bool items_matches(int i, const char *text);
 bool items_available(void);  // the game code has the item get (its sites were found)
+typedef struct Cpu Cpu;
+// Game-thread context published by the existing item-get hook, reset every boot.
+bool items_native_context(uint64_t *manager, uint64_t *safe_string_vtable);
+int items_native_give(Cpu *, const char *actor, int count);
 // Puts `count` of item i in the pouch on the game thread's next frame in play (a stack takes them at once, anything
 // else one entry each, at most ITEMS_MAX_EACH). false: the queue is full.
 #define ITEMS_MAX_EACH 99
@@ -65,6 +70,7 @@ ItemResult items_last_result(void);
 bool items_result_of(unsigned seq, ItemResult *out);  // request seq's result, once carried out (among the latest 64)
 // Item i's picture in the pouch as RGBA8 rows, w x h (free() it); NULL without one
 unsigned char *items_icon(int i, int *w, int *h);
+unsigned char *items_actor_icon(const char *actor, int *w, int *h);
 
 #ifdef __cplusplus
 }

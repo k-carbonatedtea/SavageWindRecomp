@@ -63,6 +63,12 @@ size_t actor_notice_strike_text(uint16_t *out, size_t capacity, const char *text
     return actor_notice_text_with(out, capacity, text, killed, NULL);
 }
 
+size_t actor_notice_group_title(uint16_t *out, size_t capacity) {
+    assert(capacity >= 2);
+    out[0] = 'G'; out[1] = 0;
+    return 1;
+}
+
 size_t actor_notice_message_text(uint16_t *out, size_t capacity, const char *text) {
     return actor_notice_text_with(out, capacity, text, 1, NULL);
 }
@@ -99,9 +105,9 @@ void guest_call(Cpu *c, uint64_t fn) {
         ST32(component + 0x200, 1);
         enqueues++;
     } else if (fn == g_site.replace_toast_start) {
-        assert(c->x[1] == 1 && enqueues == starts + 1 && LD32(component + 0x200) == 1);
+        assert(c->x[1] == !g_notice_memory->line.options.silent && enqueues == starts + 1 && LD32(component + 0x200) == 1);
         ST32(component + 0x200, 0);
-        ST32(component + 0x104, 1);
+        ST32(component + 0x104, c->x[1] ? 1 : 3);
         assert(rt_actor_notice_hud_text(component, output));
         uint64_t text = LD64(output);
         assert(text && LD32(output + 8) == 3 && !LD16(text + 4));
@@ -159,6 +165,71 @@ static void setup(void) {
     g_game_version = "1.9.0";
 }
 
+static void test_banner_style(Cpu *cpu, bool silent, int milliseconds) {
+    setup();
+    actor_notice_message("Weather", (ActorNoticeOptions){.silent=silent, .duration_ms=milliseconds});
+    tick(cpu, 60);
+    assert(starts == 1 && LD32(component + 0x104) == (silent ? 3 : 1));
+    ST32(component + 0x104, 7);  // end of In, native hold timer starts
+    const float original = 90.0f;
+    float target;
+    memcpy((void *)(uintptr_t)(component + 0x13c), &original, sizeof original);
+    for (int i = 0; i < 2; i++) {
+        int flags = actor_notice_update_begin(component);
+        memcpy(&target, (void *)(uintptr_t)(component + 0x13c), sizeof target);
+        assert(target == (milliseconds ? milliseconds * 30.0f / 1000 : original));
+        if (i) ST32(component + 0x104, 2); // native hold ended, close pending
+        actor_notice_update_end(component, flags);
+        memcpy(&target, (void *)(uintptr_t)(component + 0x13c), sizeof target);
+        assert(target == original);
+    }
+    assert(LD32(component + 0x104) == (silent ? 4 : 2));
+    strcpy((char *)(uintptr_t)native_tag, "OrdinaryGameplayMessage");
+    assert(!actor_notice_update_begin(component));
+    assert(!actor_notice_update_begin(other_component));
+}
+
+static void test_deck_folding(Cpu *cpu) {
+    setup();
+    ActorSpawnNotice notice = {.options = {.group = 31}};
+    actor_notice_spawned_with(cpu, "Alpha", 2, &notice);
+    for (int i = 0; i < 10; i++) tick(cpu, 30);
+    assert(!starts);
+    actor_notice_spawned_with(cpu, "Alpha", 3, &notice);
+    for (int i = 0; i < 12; i++) tick(cpu, 30);
+    assert(!starts && g_notice_count == 1);
+    for (int i = 0; i < 7; i++) tick(cpu, 30);
+    assert(starts == 1 && delivered_count[0] == 5);
+
+    strcpy(notice.text, "Custom");
+    actor_notice_spawned_with(cpu, "Alpha", 1, &notice);
+    actor_notice_spawned_with(cpu, "Alpha", 2, &notice);
+    PendingNotice *pending = &g_notice_queue[g_notice_head];
+    NoticeText display = display_line(pending);
+    assert(display.text[2] == ' ' && display.text[3] == 0xd7 && display.text[4] == '3');
+    actor_notice_message("Weather", notice.options);
+    assert(g_notice_count == 1 && pending->mixed && pending->events == 3);
+    display = display_line(pending);
+    assert(display.text[0] == 'G' && display.text[2] == 0xd7 && display.text[3] == '3');
+    notice.options.group++;
+    actor_notice_message("Weather", notice.options);
+    notice.options.group--;
+    actor_notice_message("Weather", notice.options);
+    now += FOLD_GAP_NS;
+    actor_notice_message("Weather", notice.options);
+    assert(g_notice_count == 4); // A second deck and a quiet interval each end a burst.
+    notice.options.silent = true;
+    actor_notice_message("Weather", notice.options);
+    assert(g_notice_count == 5);
+    actor_notice_clear();
+    for (int i = 0; i < 12; i++) {
+        actor_notice_message("Weather", notice.options);
+        now += FOLD_MAX_NS / 10;
+    }
+    assert(g_notice_count == 2); // Continuous generation still produces visible summaries.
+    actor_notice_clear();
+}
+
 int main(void) {
 #ifdef _WIN32
     assert(VirtualAlloc((void *)(uintptr_t)base, TEST_MEMORY_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) ==
@@ -170,6 +241,11 @@ int main(void) {
     Cpu cpu;
     memset(&cpu, 0xa5, sizeof cpu);
     cpu.sp = base + 0x1f000;
+    test_banner_style(&cpu, false, 0);
+    test_banner_style(&cpu, false, 750);
+    test_banner_style(&cpu, true, 250);
+    test_banner_style(&cpu, true, 10000);
+    test_deck_folding(&cpu);
     unsigned rates[] = {30, 60, 90, 120};
     for (unsigned r = 0; r < sizeof rates / sizeof *rates; r++) {
         setup();
@@ -301,14 +377,14 @@ int main(void) {
 
     setup();
     char message[] = "Weather %n {count}";
-    actor_notice_message(message);
+    actor_notice_message(message, (ActorNoticeOptions){0});
     message[0] = 'X';
     tick(&cpu, 60);
     assert(starts == 1 && delivered_actor[0] == 'W' && delivered_count[0] == 1);
 
     setup();
     g_game_version = "unknown";
-    actor_notice_message("Weather");
+    actor_notice_message("Weather", (ActorNoticeOptions){0});
     spawn(&cpu, "Alpha", 3);
     tick(&cpu, 60);
     assert(!enqueues && !starts);

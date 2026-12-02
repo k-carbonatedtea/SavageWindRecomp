@@ -1706,5 +1706,5 @@ T("Beams of sunlight through trees and openings. Off: no beams.", "ลำแส�
 T("Lamp and torch light", "แสงจากโคมและคบเพลิง")
 T("The light lamps, torches and fires cast around them. Off: the flames still glow, faster at night.", "แสงที่โคม คบเพลิง และกองไฟส่องรอบตัว ปิด: เปลวไฟยังเรืองแสง เร็วขึ้นตอนกลางคืน")
 T("HUD", "")
-T("Treasure Chest", "หีบสมบัติ")
 T("Summoning %s", "กำลังเรียก %s")
+T("Deck notifications", "การแจ้งเตือนของสำรับ")
