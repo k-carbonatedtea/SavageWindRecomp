@@ -49,6 +49,18 @@
 
 // Optional helpers are zero when their complete feature group was not found.
 #define GAME_SITES_OPTIONAL(X) \
+    X(combat_process_mgr)     /* loaded ProcessMgr registry (not a spawn history) */ \
+    X(combat_process_next)    /* next(manager, locked mutex, previous, flags) */ \
+    X(combat_actor_profile)   /* ActorLink -> validated Actor profile SafeString */ \
+    X(combat_lock) \
+    X(combat_unlock) \
+    X(combat_effect_mgr) \
+    X(combat_effect_create)   /* native effect only, without a damaging shockwave */ \
+    X(combat_effect_alive) \
+    X(combat_effect_matrix) \
+    X(combat_lightning_name) \
+    X(notice_hud_enqueue)     /* Pa_Information_00: (component, message type, SafeString parameter) */ \
+    X(notice_hud_text)        /* marked request's native top-center message lookup call */ \
     X(ui_control_layer)       /* a UI screen's input layer (runtime/menu_wrap.c) */ \
     X(pouch_lock)             /* native recursive inventory mutex */ \
     X(pouch_unlock)           \

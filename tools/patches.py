@@ -423,6 +423,21 @@ def _msg_find(gen, a):
             f'  /* {a:#x}: stp x29, x30, [sp, #-0x30]! (message file: find a label) */')
 
 
+def _notice_hud_text(gen, a):
+    # 1.9.0's native Information component has copied the queued parameter to
+    # this +0x150 SafeString. Other requests keep their ordinary message lookup.
+    w = _word(gen, a)
+    assert w == 0x94036b1e, hex(w)  # bl the native message lookup
+    assert _word(gen, a + 4) == 0xf9401260  # ldr x0, [x19, #0x20]
+    target = a + sext(w & 0x03ffffff, 26) * 4
+    fn = f'f_{target:x}'
+    return ('{ extern int rt_actor_notice_hud_text(uint64_t, uint64_t); '
+            f'c->x[30] = {a + 4:#x}ull; '
+            'if (rt_actor_notice_hud_text(c->x[19], c->x[2])) c->x[0] = 0; '
+            f'else {{ extern void {fn}(Cpu *); {fn}(c); }} }}'
+            f'  /* {a:#x}: native Information message lookup */')
+
+
 def _pause_upgrade(flag, value):
     # The pause menu System page's setup adds a seventh button (0x53, Pa_Btn_06, in the gap the layout leaves under Load)
     # when the Nintendo Switch 2 Edition upgrade is offered (+0x280) and not owned (+0x281): with the runtime's
@@ -1374,6 +1389,21 @@ def _item_tick(gen, a):
             f'  /* {a:#x}: sub sp, sp, #0x70 (Link\'s damage handling: adding items) */')
 
 
+def _actor_mgr_instance_key(gen, a):
+    assert _word(gen, a) == 0x39400108, hex(_word(gen, a))  # ldrb w8, [x8]
+    assert _word(gen, a - 4) == 0xf94003e8, hex(_word(gen, a - 4))  # ldr x8, [sp]
+    return ('{ extern uint64_t rt_actor_mgr_instance_key(uint64_t); '
+            'uint64_t key = rt_actor_mgr_instance_key(c->x[8]); '
+            'ST64(c->sp, key); c->x[8] = LD8(key); }')
+
+
+def _actor_mgr_equipment_scale(gen, a):
+    assert _word(gen, a) == 0xbd042260, hex(_word(gen, a))  # str s0, [x19, #0x420]
+    return ('{ ST32(c->x[19] + 0x420, (uint32_t)c->v[0]); '
+            'extern void rt_actor_mgr_equipment_scale(Cpu *, uint64_t); '
+            'rt_actor_mgr_equipment_scale(c, c->x[19]); }')
+
+
 # tools/game_sites.py site -> its patch
 # BOTW's streaming Yaz0 decoder (1.9.0 0x700131d674; x0 its state, x1/w2 the input chunk): in native code
 # (runtime/hle/yaz0.c rt_yaz0, which declines the first call of a stream, the one that reads its header). Its return
@@ -1625,6 +1655,7 @@ PATCHES = {
     'pause_upgrade_owned': _pause_upgrade(0x281, 0),
     'pause_upgrade_text': _pause_upgrade_text,
     'msg_find': _msg_find,
+    'notice_hud_text': _notice_hud_text,
     'msg_lookup': _title_msg,
     'frame_wait': _frame_wait,
     'title_version_text_a': _title_version_text(20, 0xf9408682),
@@ -1737,6 +1768,9 @@ PATCHES = {
     'horse_stick_scale': _horse_stick_scale,
     'horse_play_rate': _horse_play_rate,
     'item_tick': _item_tick,
+    'actor_mgr_instance_key': _actor_mgr_instance_key,
+    'actor_mgr_instance_key_size': _actor_mgr_instance_key,
+    'actor_mgr_equipment_scale': _actor_mgr_equipment_scale,
     'place_count_read': _place_count_read,
     'place_travel': _place_travel,
     'place_icon': _place_icon,

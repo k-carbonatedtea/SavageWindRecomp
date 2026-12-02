@@ -809,7 +809,7 @@ test-dlc-check: $(B)/test_dlc_check
 .PHONY: test-game-file-size test-file-size-cache test-dlc-check
 
 # the command layer of the control endpoint (who may run what, the queue, the text)
-$(B)/test_control: tools/test_control.c runtime/control.c runtime/control.h
+$(B)/test_control: tools/test_control.c runtime/control.c runtime/control.h runtime/local_socket.h
 	@mkdir -p $(B)
 	$(CC) -O1 -g -Wall $(OSFLAGS) -Iruntime -o $@ tools/test_control.c runtime/control.c -lpthread -lm \
 	    $(if $(filter windows,$(PLATFORM)),-lws2_32)
@@ -820,6 +820,65 @@ test-control: $(B)/test_control
 	env -u SAVAGEWIND_CONTROL -u SAVAGEWIND_DEV SAVAGEWIND_COMPANION=47977 $(B)/test_control companion
 
 .PHONY: test-control
+
+$(B)/test_actor_mgr: tools/test_actor_mgr.c runtime/actor_mgr.c runtime/actor_mgr.h runtime/actor_live.h runtime/actor_spawn.h runtime/local_socket.h runtime/weather.h runtime/region_atmosphere.h
+	@mkdir -p $(B)
+	$(CC) -O1 -g -Wall $(OSFLAGS) -Iruntime -o $@ $(filter %.c,$^) -lpthread -lm \
+	    $(if $(filter windows,$(PLATFORM)),-lws2_32)
+
+$(B)/test_actor_spawn: tools/test_actor_spawn.c runtime/actor_spawn.c $(RT_HDRS)
+	@mkdir -p $(B)
+	$(CC) -O1 -g -Wall -Wno-unused-function $(OSFLAGS) -Iruntime -o $@ $< -lpthread -lm
+
+$(B)/test_actor_notice: tools/test_actor_notice.c runtime/actor_notice.c $(RT_HDRS)
+	@mkdir -p $(B)
+	$(CC) -O1 -g -Wall -Wno-unused-function $(OSFLAGS) -Iruntime -o $@ $< -lm
+
+$(B)/test_actor_notice_text: tools/test_actor_notice_text.cpp runtime/ui/actor_notice_text.mm $(RT_HDRS)
+	@mkdir -p $(B)
+	$(CXX) -O1 -g -Wall $(OSFLAGS) -std=c++17 -Iruntime -o $@ $<
+
+$(B)/test_actor_catalog: tools/test_actor_catalog.c runtime/actor_catalog.c $(RT_HDRS)
+	@mkdir -p $(B)
+	$(CC) -O1 -g -Wall $(OSFLAGS) -Iruntime -o $@ $< -lpthread
+
+$(B)/test_actor_combat: tools/test_actor_combat.c runtime/actor_combat.c $(RT_HDRS)
+	@mkdir -p $(B)
+	$(CC) -O1 -g -Wall -Wno-unused-function $(OSFLAGS) -Iruntime -o $@ $< -lm
+
+test-actor-combat: $(B)/test_actor_combat
+	$(B)/test_actor_combat
+
+.PHONY: test-actor-combat
+
+test-actor-mgr: $(B)/test_actor_mgr $(B)/test_actor_spawn $(B)/test_actor_notice $(B)/test_actor_notice_text $(B)/test_actor_catalog
+	$(B)/test_actor_mgr
+	$(B)/test_actor_spawn
+	$(B)/test_actor_notice
+	$(B)/test_actor_notice_text
+	$(B)/test_actor_catalog
+
+.PHONY: test-actor-mgr
+
+$(B)/test_actor_live: tools/test_actor_live.c runtime/actor_live.c $(RT_HDRS)
+	@mkdir -p $(B)
+	$(CC) -O1 -g -Wall $(OSFLAGS) -Iruntime -o $@ $< -lpthread -lm
+
+test-actor-live: $(B)/test_actor_live
+	$(B)/test_actor_live
+
+test-actor-mgr: test-actor-live test-actor-combat
+.PHONY: test-actor-live
+
+$(B)/test_weather: tools/test_weather.c runtime/weather.c $(RT_HDRS)
+	@mkdir -p $(B)
+	$(CC) -O1 -g -Wall -Wno-unused-function $(OSFLAGS) -Iruntime -o $@ $<
+
+test-weather: $(B)/test_weather
+	$(B)/test_weather
+
+test-actor-mgr: test-weather
+.PHONY: test-weather
 
 # the named places behind goto (shrine 5, korok H23, stable wetland ...)
 $(B)/test_places: tools/test_places.c runtime/control_places.c runtime/control_places.h runtime/control_places_data.inc

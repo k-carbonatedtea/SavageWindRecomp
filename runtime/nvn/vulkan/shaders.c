@@ -1501,6 +1501,55 @@ static const char *builtin_src(const char *name, int *stage) {
                "  o = vec4(max(r, 0.0), e4.a);\n"
                "}\n";
     }
+    // Region atmosphere cards: distance in the world camera's view, from the resolved scene depth.
+    if (!strcmp(name, "region_atmosphere.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set=0,binding=0) uniform sampler2D picture;\n"
+               "layout(set=0,binding=1) uniform sampler2D depthMap;\n"
+               "layout(push_constant) uniform P { vec4 view; vec4 effect; } pc;\n"
+               "layout(location=0) out vec4 o;\n"
+               "float distanceAt(vec2 uv) {\n"
+               "  ivec2 sz = textureSize(depthMap,0);\n"
+               "  float z = texelFetch(depthMap,clamp(ivec2(uv*vec2(sz)),ivec2(0),sz-1),0).r;\n"
+               "  return pc.view.z*pc.view.w/mix(pc.view.w,pc.view.z,z);\n"
+               "}\n"
+               "float hash(vec2 p) { vec3 q=fract(p.xyx*0.1031); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }\n"
+               "float noise2(vec2 p) {\n"
+               "  vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);\n"
+               "  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+1.0),f.x),f.y);\n"
+               "}\n"
+               "void main() {\n"
+               "  vec2 uv=gl_FragCoord.xy/pc.view.xy, p=uv*vec2(pc.view.x/pc.view.y,1.0);\n"
+               "  float d=distanceAt(uv), t=pc.effect.y;\n"
+               "  int mode=int(pc.effect.x);\n"
+               "  if (mode==3) {\n"
+               "    vec2 wave=vec2(sin(p.y*118.0+4.2*t+4.0*sin(p.x*13.0-t)),sin(p.x*61.0-2.7*t+p.y*32.0));\n"
+               "    float drift=noise2(p*vec2(10,21)-vec2(0,2*t));\n"
+               "    vec2 offset=wave*vec2(0.0037,0.0015)*(0.35+drift);\n"
+               "    float weight=smoothstep(3.0,18.0,min(d,distanceAt(uv+offset)));\n"
+               "    o=texture(picture,clamp(uv+weight*offset,vec2(0),vec2(1)));\n"
+               "    o.rgb*=mix(vec3(1),vec3(1.07,1.01,0.93),weight);\n"
+               "    return;\n"
+               "  }\n"
+               "  vec4 scene=texture(picture,uv);\n"
+               "  float brightness=dot(scene.rgb,vec3(0.2126,0.7152,0.0722));\n"
+               "  float light=sqrt(clamp(brightness,0.012,1.0));\n"
+               "  float range=max(d-2.0,0.0);\n"
+               "  if (mode==1) {\n"
+               "    float gust=noise2(vec2(p.x*3.0-t*0.85,p.y*11.0+p.x*1.7));\n"
+               "    float veil=1.0-exp(-range*(0.038+0.065*gust));\n"
+               "    float grit=smoothstep(0.76,0.94,noise2(vec2(p.x*92.0-t*27.0,p.y*480.0+p.x*32.0)));\n"
+               "    vec3 dust=vec3(0.78,0.46,0.20)*(0.32+0.76*light);\n"
+               "    o=vec4(mix(scene.rgb,dust,veil*0.95)+dust*grit*veil*0.18,scene.a);\n"
+               "  } else {\n"
+               "    float bank=noise2(p*vec2(3.5,8.0)+vec2(t*0.055,0));\n"
+               "    float veil=1.0-exp(-range*(0.085+0.038*bank));\n"
+               "    vec3 mist=vec3(0.64,0.73,0.77)*(0.38+0.65*light);\n"
+               "    o=vec4(mix(scene.rgb,mist,veil*0.98),scene.a);\n"
+               "  }\n"
+               "}\n";
+    }
     // Colour grading of the 3D scene (Video > Colour; exec.c scene_post, runtime/color_grade.h). The scene holds
     // linear light (BOTW's 10-bit composite input; the game sRGB-encodes the final image when it presents it). In
     // linear light: g.rgb = exposure x white balance, a.x = saturation (Rec. 709 luma kept). Then, sRGB-encoded as the

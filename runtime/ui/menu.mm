@@ -47,6 +47,7 @@ extern "C" {
 #include "../hle.h"
 #include "../items.h"
 #include "../settings.h"
+#include "../weather.h"
 bool rtr_supported(void);  // (nvn/vulkan/raytrace.h)
 #include "../gamelib.h"
 #include "../quick_inventory_sort.h"
@@ -65,7 +66,7 @@ extern "C" {
 #include "menu.h"
 void input_reset(void);
 bool input_tilt_active(void);
-void input_pc_escape(bool down);
+void input_keyboard_escape(bool down);
 void controls_bindings_draw(float scale);  // controls_ui.mm
 #include "../input_bind.h"
 #include "../perfmon.h"
@@ -343,10 +344,10 @@ bool menu_handle_event(const SDL_Event *e) {
         return true;
     }
     if (e->type == SDL_EVENT_KEY_UP && e->key.scancode == SDL_SCANCODE_ESCAPE)
-        input_pc_escape(false);
+        input_keyboard_escape(false);
     if (pc_cursor_enabled() && !capturing() && !typing && !game_options_input_hold() &&
         (e->type == SDL_EVENT_KEY_DOWN || e->type == SDL_EVENT_KEY_UP) && e->key.scancode == SDL_SCANCODE_ESCAPE) {
-        if (!e->key.repeat) input_pc_escape(e->type == SDL_EVENT_KEY_DOWN);
+        if (!e->key.repeat) input_keyboard_escape(e->type == SDL_EVENT_KEY_DOWN);
         return true;
     }
     if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN && g_cursor_free.load() && !capturing() && !pc_cursor_active() && !pc_gyro_scene_active()) {
@@ -678,6 +679,14 @@ static void drain_events(ImGuiIO &io) {
         case QEvent::TEXT: io.AddInputCharactersUTF8(q.text); break;
         case QEvent::FOCUS: io.AddFocusEvent(q.down); break;
         }
+    }
+    // Release held navigation keys when the option is enabled, including keys that repeat inside ImGui.
+    static bool limited;
+    if (limited != g_settings.keyboard_function_keys_only) {
+        limited = g_settings.keyboard_function_keys_only;
+        if (limited)
+            for (int k = ImGuiKey_Keyboard_BEGIN; k < ImGuiKey_Keyboard_END; ++k)
+                if (k < ImGuiKey_F1 || k > ImGuiKey_F12) io.AddKeyEvent((ImGuiKey)k, false);
     }
 }
 
@@ -1806,8 +1815,10 @@ static void cheats_options(void) {
     static const char *const weather[WEATHER_COUNT] = {"Automatic", "No rain", "No thunderstorms", "Clear", "Cloudy",
                                                        "Rain", "Heavy rain", "Snow", "Heavy snow", "Thunderstorm",
                                                        "Thunder rain", "Rain in sunshine"};  // (settings.h weather)
-    opt_dropdown("Weather", &g_settings.weather, weather, WEATHER_COUNT, 0,
-                 "Holds the weather you pick, or keeps out rain or thunderstorms. Cutscenes keep theirs.");
+    int weather_setting = g_settings.weather;
+    if (opt_dropdown("Weather", &weather_setting, weather, WEATHER_COUNT, 0,
+                     "Holds the weather you pick, or keeps out rain or thunderstorms. Cutscenes keep theirs."))
+        weather_set(weather_setting);
     {   // the hour, as the console's `time`: the game's clock, read every frame (it runs on while the menu is up)
         bool held = false;
         float now = test_warp_hour(&held);
@@ -2214,6 +2225,10 @@ static void tab_teleport(void) {
 }
 
 static void tab_about(void) {
+    header("Keyboard");
+    if (toggle("Limit keyboard to F1-F12", &g_settings.keyboard_function_keys_only)) settings_save();
+    hint("Ignore all other keys during play, including in menus and text fields. The mouse and controller still work.");
+    ImGui::Spacing();
     header("Movement");
     toggle("D-pad as left stick", &g_settings.dpad_move);
     hint("The d-pad (and the arrow keys) also move like the left stick while the stick is at rest.");

@@ -2021,6 +2021,27 @@ static void prelaunch_tab(float sc) {
         ImGui::Separator();
         ImGui::Spacing();
     };
+    heading("ActorMgr connection port");
+    static char port_text[32];
+    static int shown_port = -1;
+    if (shown_port != g_settings.actor_mgr_port) {
+        shown_port = g_settings.actor_mgr_port;
+        snprintf(port_text, sizeof port_text, "%d", shown_port);
+    }
+    ImGui::SetNextItemWidth(180 * sc);
+    bool confirmed = ui_input_text("##actor_mgr_port", port_text, sizeof port_text,
+                                   ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_AutoSelectAll |
+                                   ImGuiInputTextFlags_EnterReturnsTrue, NULL, "ActorMgr connection port");
+    int port = settings_parse_actor_mgr_port(port_text);
+    if ((confirmed || ImGui::IsItemDeactivatedAfterEdit()) && port >= 0 && port != g_settings.actor_mgr_port) {
+        g_settings.actor_mgr_port = shown_port = port;
+        settings_save();
+    }
+    ImGui::PushTextWrapPos(0);
+    if (port < 0) ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "%s", tr("Enter a port from 0 to 65535."));
+    ImGui::TextDisabled("%s", tr("Local apps can spawn actors on this port when you start the game. Use 0 to turn ActorMgr off, or enter a port such as 17777."));
+    ImGui::PopTextWrapPos();
+    ImGui::Spacing();
     heading("Game files");
     FileSizeCache::Value size = g_file_size.get();
 #ifdef _WIN32

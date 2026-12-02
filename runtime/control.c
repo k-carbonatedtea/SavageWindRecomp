@@ -1,14 +1,5 @@
 // Control commands: the registry, the local socket and the queue other front ends use (runtime/control.h). Only the socket thread touches sockets; handlers run at the frame boundary.
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <sys/select.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#endif
+#include "local_socket.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <locale.h>
@@ -20,26 +11,11 @@
 
 #include "rt.h"
 #include "control.h"
+#include "wire_json.h"
 
-enum { MAX_COMMANDS = 128, MAX_CLIENTS = 4, MAX_LINE = 4096, MAX_PENDING = 64, MAX_JSON = 1024 * 1024 };
-#ifdef _WIN32
-typedef SOCKET ControlSocket;
-#define BAD_SOCKET INVALID_SOCKET
-#define close_socket closesocket
-static bool socket_again(void) { int e = WSAGetLastError(); return e == WSAEWOULDBLOCK || e == WSAEINTR; }
-static bool nonblocking(ControlSocket s) { u_long on = 1; return ioctlsocket(s, FIONBIO, &on) == 0; }
-#else
-typedef int ControlSocket;
-#define BAD_SOCKET (-1)
-#define close_socket close
-static bool socket_again(void) { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR; }
-static bool nonblocking(ControlSocket s) {
-    int flags = fcntl(s, F_GETFL, 0);
-    return s < FD_SETSIZE && flags >= 0 && fcntl(s, F_SETFL, flags | O_NONBLOCK) == 0;
-}
-#endif
+enum { MAX_COMMANDS = 128, MAX_CLIENTS = 4, MAX_LINE = 4096, MAX_PENDING = 64 };
+typedef LocalSocket ControlSocket;
 
-typedef struct { char *s; size_t len, cap; bool bad; } Json;
 struct ControlReply { Json data; Json lines; char *copy; char *error; bool failed, exit_after; };
 typedef struct Request {
     struct Request *next;
@@ -75,36 +51,6 @@ static ControlSocket listener = BAD_SOCKET;
 static Connection clients[MAX_CLIENTS];  // owned by the socket thread
 static int inflight;
 
-static void append(Json *j, const char *s, size_t n) {
-    if (j->bad) return;
-    if (n > MAX_JSON - j->len) { j->bad = true; return; }
-    size_t need = j->len + n + 1;
-    if (need > j->cap) {
-        size_t cap = need * 2;
-        if (cap > MAX_JSON + 1) cap = MAX_JSON + 1;
-        char *p = realloc(j->s, cap);
-        if (!p) { j->bad = true; return; }
-        j->s = p;
-        j->cap = cap;
-    }
-    memcpy(j->s + j->len, s, n);
-    j->len += n;
-    j->s[j->len] = 0;
-}
-static void text(Json *j, const char *s) { append(j, s, strlen(s)); }
-static void string(Json *j, const char *s) {
-    text(j, "\"");
-    const unsigned char *p = (const unsigned char *)(s ? s : ""), *start = p;
-    for (; *p && !j->bad; p++) {
-        if (*p >= 0x20 && *p != '"' && *p != '\\') continue;
-        append(j, (const char *)start, (size_t)(p - start));
-        if (*p == '"' || *p == '\\') { char esc[] = {'\\', (char)*p}; append(j, esc, 2); }
-        else { char esc[7]; snprintf(esc, sizeof esc, "\\u%04x", *p); text(j, esc); }
-        start = p + 1;
-    }
-    append(j, (const char *)start, (size_t)(p - start));
-    text(j, "\"");
-}
 static void field(ControlReply *r, const char *key) {
     if (r->data.len) text(&r->data, ",");
     string(&r->data, key);
@@ -726,40 +672,16 @@ static void *serve(void *arg) {
 static bool env_on(const char *name) { const char *v = getenv(name); return v && *v && *v != '0'; }
 
 static bool listen_on(unsigned value) {
-#ifdef _WIN32
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa)) { LOG("[control] Winsock initialization failed\n"); return false; }
-#endif
-    listener = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in address = {0};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    address.sin_port = htons((uint16_t)value);
-    bool ready = listener != BAD_SOCKET && nonblocking(listener);
-    int on = 1;
-#ifdef _WIN32
-    // (no other program may bind the same port and take the connections meant for the game)
-    if (ready) ready = setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&on, sizeof on) == 0;
-#else
-    if (ready) ready = setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) == 0;
-#endif
-    if (!ready || bind(listener, (struct sockaddr *)&address, sizeof address) || listen(listener, MAX_CLIENTS)) {
+    listener = local_listener_open(value, MAX_CLIENTS);
+    if (listener == BAD_SOCKET) {
         LOG("[control] cannot listen on 127.0.0.1:%u\n", value);
-        if (listener != BAD_SOCKET) close_socket(listener);
-        listener = BAD_SOCKET;
-#ifdef _WIN32
-        WSACleanup();
-#endif
         return false;
     }
     for (int i = 0; i < MAX_CLIENTS; i++) clients[i].socket = BAD_SOCKET;
     pthread_t thread;
     if (pthread_create(&thread, NULL, serve, NULL)) {
         LOG("[control] cannot start socket thread\n");
-        close_socket(listener); listener = BAD_SOCKET;
-#ifdef _WIN32
-        WSACleanup();
-#endif
+        local_listener_close(listener); listener = BAD_SOCKET;
         return false;
     }
     pthread_detach(thread);

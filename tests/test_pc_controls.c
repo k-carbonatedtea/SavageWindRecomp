@@ -99,6 +99,74 @@ bool framepace_in_event(void) { return false; }
 void watch_arm(void) { abort(); }
 
 static void update(void) { input_mouse_update((SDL_Window *)(uintptr_t)1); }
+
+static void test_function_keys_only(void) {
+    SDL_Event bow = {.type = SDL_EVENT_KEY_DOWN};
+    bow.key.scancode = SDL_SCANCODE_F;
+    SDL_Event attack = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN};
+    attack.button.button = SDL_BUTTON_LEFT;
+    SDL_Event pause = {.type = SDL_EVENT_KEY_DOWN};
+    pause.key.scancode = SDL_SCANCODE_F4;
+    int16_t previous = g_bind_key2[BIND_PLUS];
+    g_bind_key2[BIND_PLUS] = SDL_SCANCODE_F4;
+    assert(!input_user_blocked(&bow));
+    input_handle_event(&bow);
+    input_handle_event(&attack);
+    input_handle_event(&pause);
+    const uint64_t kept = (1ull << BTN_Y) | (1ull << BTN_PLUS);
+    const uint64_t all = kept | (1ull << BTN_ZR);
+    assert((input_buttons_now() & all) == all);
+
+    g_settings.keyboard_function_keys_only = true;
+    update();
+    assert((input_buttons_now() & all) == kept);
+    assert(input_user_blocked(&bow));
+    bow.key.which = TEST_DEVICE;
+    assert(input_user_blocked(&bow));  // scripted SDL presses must follow the same keyboard policy
+    SDL_Event e = {.type = SDL_EVENT_KEY_DOWN};
+    e.key.scancode = SDL_SCANCODE_ESCAPE;
+    assert(input_user_blocked(&e));
+    e.key.scancode = SDL_SCANCODE_F13;
+    assert(input_user_blocked(&e));
+    for (int sc = SDL_SCANCODE_F1; sc <= SDL_SCANCODE_F12; sc++) {
+        e.key.scancode = (SDL_Scancode)sc;
+        e.type = SDL_EVENT_KEY_DOWN;
+        assert(!input_user_blocked(&e));
+        e.type = SDL_EVENT_KEY_UP;
+        assert(!input_user_blocked(&e));
+    }
+    e.type = SDL_EVENT_TEXT_INPUT;
+    assert(input_user_blocked(&e));
+    e.type = SDL_EVENT_TEXT_EDITING;
+    assert(input_user_blocked(&e));
+    e.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+    assert(!input_user_blocked(&e));
+    assert(!input_user_blocked(&attack));
+
+    bow.type = pause.type = SDL_EVENT_KEY_UP;
+    bow.key.which = 0;
+    attack.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    assert(!input_user_blocked(&bow));
+    input_handle_event(&bow);
+    input_handle_event(&pause);
+    input_handle_event(&attack);
+    assert(!(input_buttons_now() & all));
+    input_pc_escape(true);  // right mouse still holds the pause button when the blocked Esc key is released
+    input_keyboard_escape(false);
+    assert(input_buttons_now() & (1ull << BTN_PLUS));
+    input_pc_escape(false);
+    assert(!(input_buttons_now() & (1ull << BTN_PLUS)));
+    g_settings.keyboard_function_keys_only = false;
+    update();
+    bow.type = SDL_EVENT_KEY_DOWN;
+    assert(!input_user_blocked(&bow));
+    input_handle_event(&bow);
+    assert(input_buttons_now() & (1ull << BTN_ZR));
+    bow.type = SDL_EVENT_KEY_UP;
+    input_handle_event(&bow);
+    g_bind_key2[BIND_PLUS] = previous;
+}
+
 int main(void) {
     unsetenv("SAVAGEWIND_INPUT"); unsetenv("SAVAGEWIND_HOST_INPUT");
     assert(g_bind_key[BIND_RIGHT] == SDL_SCANCODE_1);
@@ -128,6 +196,7 @@ int main(void) {
     // Pointer support must leave normal play bindings alone: F draws the bow,
     // right mouse raises the shield/locks on, and left mouse attacks.
     mouse_held=true;
+    test_function_keys_only();
     SDL_Event e={0};e.type=SDL_EVENT_MOUSE_BUTTON_DOWN;e.button.button=SDL_BUTTON_RIGHT;
     input_handle_event(&e);assert(input_buttons_now()&(1ull<<BTN_ZL));
     assert(!(input_buttons_now()&(1ull<<BTN_ZR)));

@@ -62,6 +62,25 @@ PAD_QUERY = ('a9be7bfd a9014ff4 910003fd 7100a43f 90000008/9f00001f 91000108/ffc
 OPT_TWO_SITES = ('opt_two_redraw', 'opt_two_select', 'opt_two_state', 'opt_two_decide', 'opt_two_after', 'opt_two_row_state', 'opt_two_update_control', 'opt_two_initial_control', 'opt_two_left', 'opt_two_right', 'opt_two_text', 'opt_two_help', 'opt_two_pane_calc')
 
 SITES = [
+    # Loaded enemy combat: ProcessMgr's own locked iterator, Actor RTTI/profile
+    # query, and thunder's effect-only path (no LightningShockwave collider).
+    # Native 1.9.0 callers: 1519ce0, 1070fd4 and 142cdfc respectively.
+    Site('combat_process_mgr', 'got', '90000018/9f00001f f9400013 aa0003f7 f9400318/ffc003ff aa0203f4 aa0103f5 f9400300 94000000/fc000000', 3),
+    Site('combat_process_next', 'code', '9100c008 eb01011f 54000000/ff00001f aa1f03e0 d65f03c0 a9bd7bfd a90157f6 a9024ff4', 0),
+    Site('combat_actor_profile', 'code', 'a9be7bfd f9000bf3 910003fd f9400413 b5000013/ff00001f 90000000/9f00001f 91000000/ffc003ff f9400bf3 a8c27bfd d65f03c0 94000000/fc000000 f9400268 aa0003e1 aa1303e0 f9400908 d63f0100 36000000/fff8001f f942ba68 b4000008/ff00001f', 0),
+    Site('combat_lock', 'call', '94000000/fc000000 aa1f03f6 92407ef7 aa1403e0 aa1303e1 aa1603e2 aa1703e3 94000000/fc000000', 0),
+    Site('combat_unlock', 'call', 'f9009e9f 94000000/fc000000 aa1503e0 a9434ff4 a94257f6 f9400bf7 a8c47bfd d65f03c0', 1),
+    Site('combat_effect_mgr', 'got', '90000008/9f00001f 90000009/9f00001f 91000129/ffc003ff f9400108/ffc003ff 3941726a 910023e3 52800042 f90007ff', 3),
+    Site('combat_effect_create', 'call', '94000000/fc000000 910023e0 94000000/fc000000 36000000/fff8001f 910023e0 d100c3a1 94000000/fc000000 f9400a60', 0),
+    Site('combat_effect_alive', 'code', 'f9400008 b4000008/ff00001f b9402108 b9400809 6b09011f 54000001/ff00001f 52800020 d65f03c0', 0),
+    Site('combat_effect_matrix', 'code', 'f9400008 b4000008/ff00001f b9402109 b940080a 6b0a013f 54000001/ff00001f 3dc00020 b2091be9', 0),
+    Site('combat_lightning_name', 'ref', '90000009/9f00001f 91000129/ffc003ff f9455d08 3941726a 910023e3 52800042 f90007ff b90013ff', 1),
+    # MainScreen_00's Pa_Information_00: queue a native top-center notice, and
+    # supply ActorMgr text only for its marked request at the message lookup.
+    Site('notice_hud_enqueue', 'code', 'a9ba7bfd a9016ffc a90267fa a9035ff8 a90457f6 a9054ff4 '
+         '910003fd 9106c013', 0),
+    Site('notice_hud_text', 'code', '94000000/fc000000 f9401260 90000008/9f00001f 91000108/ffc003ff '
+         '910003e1 910043e2 a90023f5 94000000/fc000000', 0),
     # Experimental dual binding cells. Every pattern must match; no KNOWN fallback.
     Site('opt_two_redraw', 'code', 'd10103ff a9017bfd a90257f6 a9034ff4 910043fd 90000009/9f00001f 91000129/ffc003ff b9405008', 0),
     Site('opt_two_select', 'code', 'b976b008 7100051f 5400000b/ff00001f a9be7bfd a9014ff4 910003fd 9000000b/9f00001f 9100016b/ffc003ff', 0),
@@ -510,6 +529,15 @@ SITES = [
          'f9400d08 d63f0100 90000008/9f00001f 910103e4', 0),
     Site('inst_params_add_string', 'call', '94000000/fc000000 aa1403e0 94000000/fc000000 36000000/fff8001f 90000008/9f00001f '
          '91000108/ffc003ff 910043e1 a93aa3b5', 0),
+    # ActorMgr's own @S key also becomes a private instance value before the
+    # parameter importer discards transform keys. Held equipment's direct scale
+    # paths meet at their final store; the unheld interpolation bypasses it.
+    Site('actor_mgr_instance_key', 'code', 'f94003e8 39400108 7101011f 54000000/ff00001f 910003e0 '
+         '94000000/fc000000 36000000/fff8001f 5280003a 14000000/fc000000 7200035f f94003ea', 1),
+    Site('actor_mgr_instance_key_size', 'code', 'f94003e8 39400108 7101011f 54000000/ff00001f 910003e0 '
+         '94000000/fc000000 37000000/fff8001f 39c023e8 7100151f', 1),
+    Site('actor_mgr_equipment_scale', 'code', '1e230800 1e230821 bd041a60 1e230840 bd041e61 bd042260 '
+         '6d4423e9 6d432beb', 5),
     # Generic layout draw thunk and its native eligibility checks (runtime/ui_layout.c).
     Site('ui_layout_draw', 'code', '14000000/fc000000 f9013001 b4000001/ff00001f d10403ff a90a7bfd a90b6ffc a90c67fa a90d5ff8', 0),
     Site('ui_layout_native', 'code', '39440008 7100011f 39440809 3943f80a 3943fc0b 7a401920 7a400944 7a421964', 0),
@@ -633,6 +661,9 @@ SITES = [
 # second group it turns it without the game's camera inversion options. Without the pause System page's sites it
 # has no Achievements button (Achievements are still in Options).
 OPTIONAL_GROUPS = [
+    ('combat_process_mgr', 'combat_process_next', 'combat_actor_profile', 'combat_lock', 'combat_unlock',
+     'combat_effect_mgr', 'combat_effect_create', 'combat_effect_alive', 'combat_effect_matrix', 'combat_lightning_name'),
+    ('notice_hud_enqueue', 'notice_hud_text'),
     ('ui_layout_draw', 'ui_layout_native', 'ui_layout_pane'),
     ('replace_layout_calculate', 'pouch_can_receive', 'replace_toast_start', 'replace_pickup_status',
      'replace_draw_info_reset', 'actor_link_copy', 'replace_interaction_target', 'actor_link_assign',
@@ -699,6 +730,7 @@ OPTIONAL_GROUPS = [
     ('pouch_item_remove',),
     ('actor_create', 'actor_creator', 'actor_create_heap', 'inst_params_vt', 'inst_params_init', 'inst_params_add',
      'inst_params_add_string'),  # (reward chests: without them a reward waits for room in the pouch)
+    ('actor_mgr_instance_key', 'actor_mgr_instance_key_size', 'actor_mgr_equipment_scale'),
     ('horse_cam_lr',),
     ('game_heap_size', 'game_root_heap_size'),  # (both or neither: the root heap must fit in the heap)
     ('game_fixed_heap_size', 'game_texarc_heap_size'),  # (both or neither: TexArcWork is made inside FixedHeap)
@@ -713,6 +745,18 @@ OPTIONAL = {n for g in OPTIONAL_GROUPS for n in g}
 
 KNOWN = {
     '1.9.0': {
+        'combat_process_mgr': 0x7001e937f8,
+        'combat_process_next': 0x70015199f4,
+        'combat_actor_profile': 0x7001070fd4,
+        'combat_lock': 0x7000eaff08,
+        'combat_unlock': 0x7000eaff18,
+        'combat_effect_mgr': 0x7001e3f2b0,
+        'combat_effect_create': 0x700159f00c,
+        'combat_effect_alive': 0x700159f9a0,
+        'combat_effect_matrix': 0x700159f8a8,
+        'combat_lightning_name': 0x70015e5552,
+        'notice_hud_enqueue': 0x7000da9df4,
+        'notice_hud_text': 0x7000da9bf8,
         'cjk_font_size': 0x7000017d40,
         'cjk_font_bin': 0x7000017d78,
         'cjk_font_quad': 0x7000017f78,
@@ -990,6 +1034,9 @@ KNOWN = {
         'inst_params_init': 0x700112615c,
         'inst_params_add': 0x7001126168,
         'inst_params_add_string': 0x7000589948,
+        'actor_mgr_instance_key': 0x70010c8584,
+        'actor_mgr_instance_key_size': 0x70010c8794,
+        'actor_mgr_equipment_scale': 0x70007a9f64,
         'place_count_read': 0x7000d7bea4,
         'place_travel': 0x7000d7b904,
         'place_icon': 0x7000dac488,

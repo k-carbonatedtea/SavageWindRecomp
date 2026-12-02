@@ -358,6 +358,17 @@ void hdr_look_init_peak(void) {
 
 static bool g_loaded;  // (settings_reload: read again)
 
+int settings_parse_actor_mgr_port(const char *value) {
+    if (!*value) return -1;
+    int port = 0;
+    for (; *value; value++) {
+        if (*value < '0' || *value > '9') return -1;
+        port = port * 10 + (*value - '0');
+        if (port > 65535) return -1;
+    }
+    return port;
+}
+
 void settings_reload(void) {
     g_loaded = false;
     settings_load();
@@ -366,6 +377,7 @@ void settings_reload(void) {
 void settings_load(void) {
     if (g_loaded) return;
     g_loaded = true;
+    g_settings.actor_mgr_port = 0;
     FILE *f = fopen(SETTINGS_FILE, "r");
     if (!f) {
         handheld_first_setup();
@@ -498,6 +510,7 @@ void settings_load(void) {
         else if (!strcmp(key, "discord_rpc")) g_settings.discord_rpc = atoi(val) != 0;
         else if (!strcmp(key, "camera_keep_stealth")) g_settings.camera_keep_stealth = atoi(val) != 0;
         else if (!strcmp(key, "dpad_move")) g_settings.dpad_move = atoi(val) != 0;
+        else if (!strcmp(key, "keyboard_function_keys_only")) g_settings.keyboard_function_keys_only = atoi(val) != 0;
         else if (!strcmp(key, "menu_wrap")) g_settings.menu_wrap = atoi(val) != 0;
         else if (!strcmp(key, "prompts_follow")) g_settings.prompts_follow = atoi(val) != 0;
         else if (!strcmp(key, "left_stick_deadzone")) g_settings.stick_deadzone[0] = (float)atof(val) / 100;  // (percent)
@@ -542,6 +555,10 @@ void settings_load(void) {
         } else if (!strcmp(key, "boot_picture")) g_settings.boot_picture = atoi(val) != 0;
         else if (!strcmp(key, "check_updates")) g_settings.check_updates = atoi(val) != 0;
         else if (!strcmp(key, "companion_apps")) g_settings.companion_apps = atoi(val) != 0;
+        else if (!strcmp(key, "actor_mgr_port")) {
+            int port = settings_parse_actor_mgr_port(val);
+            g_settings.actor_mgr_port = port < 0 ? 0 : port;
+        }
         else if (!strcmp(key, "swmm_mods")) g_settings.swmm_mods = atoi(val) != 0;
         else if (!strcmp(key, "wide_view")) g_settings.wide_view = atoi(val) != 0;
         else if (!strcmp(key, "hud_edges")) g_settings.hud_edges = atoi(val) != 0;
@@ -944,6 +961,7 @@ bool settings_save_to(const char *path) {
     fprintf(f, "quick_sort = %d\n", g_settings.quick_sort);
     fprintf(f, "discord_rpc = %d\n", g_settings.discord_rpc);
     fprintf(f, "dpad_move = %d\n", g_settings.dpad_move);
+    fprintf(f, "keyboard_function_keys_only = %d\n", g_settings.keyboard_function_keys_only);
     fprintf(f, "menu_wrap = %d\n", g_settings.menu_wrap);
     fprintf(f, "prompts_follow = %d\n", g_settings.prompts_follow);
     fprintf(f, "left_stick_deadzone = %.0f\n", g_settings.stick_deadzone[0] * 100);
@@ -973,6 +991,7 @@ bool settings_save_to(const char *path) {
     fprintf(f, "boot_picture = %d\n", g_settings.boot_picture);
     fprintf(f, "check_updates = %d\n", g_settings.check_updates);
     fprintf(f, "companion_apps = %d\n", g_settings.companion_apps);
+    fprintf(f, "actor_mgr_port = %d\n", g_settings.actor_mgr_port);
     fprintf(f, "swmm_mods = %d\n", g_settings.swmm_mods);
     static const char *const shadow[SHADOW_COUNT] = {"console", "high", "ultra", "extreme", "potato"};
     int sr = g_settings.shadow_res;

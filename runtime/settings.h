@@ -157,6 +157,7 @@ typedef struct {
     bool discord_rpc;     // Options > Gameplay: the player's Discord status shows where they are in the game
                           // (Windows; talks to the Discord app's local pipe only, never the network; off by default)
     bool dpad_move;      // the d-pad (and arrow keys) also act as the left stick while it is at rest
+    bool keyboard_function_keys_only;  // during play and in-game menus, accept only F1 through F12 from the keyboard
     bool stick_cam_on;   // Controls > Controller camera speed: stick_cam_x and _y apply (off: the game's own speed)
     int stick_cam_x, stick_cam_y;  // the right stick's camera speed, left and right / up and down, percent of the game's
     float stick_deadzone[2];  // left, right stick: a controller's stick reads 0 within this much of full tilt (radial)
@@ -187,6 +188,7 @@ typedef struct {
     bool boot_picture;        // that picture while the game loads (vulkan/device.c boot_splash_start); off: black
     bool check_updates;       // Savage Wind Configuration asks SW Update if there is a new version
     bool companion_apps;      // the read-only companion socket for map and tracker apps (control_companion_start); off
+    int actor_mgr_port;       // local ActorMgr port, 0 disables spawning requests from other apps
     bool swmm_mods;           // Play loads the mods SWMM+ deployed (runtime/ui/launcher.mm); on
     int game_memory_mb;  // the game's heap in MB, for HD texture packs (0: the game's own 3120; up to 6144), read at
                          // start (runtime/kernel.c kernel_memory_setup)
@@ -382,6 +384,7 @@ enum { GUARD_ACTION_ON, GUARD_ACTION_OFF, GUARD_ACTION_HOLD, GUARD_ACTION_COUNT 
 extern Settings g_settings;
 
 void settings_load(void);
+int settings_parse_actor_mgr_port(const char *value);  // 0..65535, or -1 for an invalid entry
 void settings_save(void);
 int hdr_look_current(void);   // 0 Off, 1..3 the selected slot while its values still match, or 4 (Custom)
 void hdr_look_apply(int slot);  // 0 Off, 1..3 a saved slot, into the HDR settings

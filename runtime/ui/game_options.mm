@@ -32,6 +32,7 @@
 
 #include <SDL3/SDL.h>
 
+#include "game_text.h"
 #include "i18n.h"
 #include "binding_row_layout.h"
 #include "option_rows.h"
@@ -2221,32 +2222,12 @@ uint64_t screen_by_id(uint32_t id) {
 }
 uint64_t options_screen(void) { return screen_by_id(SCREEN_OPTIONS); }
 
-std::u16string utf16(const char *s) {
-    std::u16string o;
-    for (const unsigned char *p = (const unsigned char *)s; p && *p;) {
-        unsigned c = *p++;
-        int n = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
-        if (n) c &= 0x3F >> n;
-        for (int i = 0; i < n && (*p & 0xC0) == 0x80; i++) c = c << 6 | (*p++ & 0x3F);
-        if (c >= 0x10000) {
-            c -= 0x10000;
-            o.push_back((char16_t)(0xD800 + (c >> 10)));
-            o.push_back((char16_t)(0xDC00 + (c & 0x3FF)));
-        } else {
-            // (Ё / ё become Е / е, as in the game's own Russian text: its Caption_00 font, the option names', has
-            // no glyph for them and left a gap)
-            o.push_back((char16_t)(c == 0x401 ? 0x415 : c == 0x451 ? 0x435 : c));
-        }
-    }
-    return o;
-}
-
 // A message for the game ({char16_t *, u32 length with the terminator} at out); id: its storage. colour: one of the
 // game's message colours (its colour tag: 0x0e, group 0, tag 3, 2 bytes of colour; 0xffff back to the text's own).
 // Right-to-left menus: the game draws text left to right, so it gets each line in visual order.
 void put_text_coloured(uint32_t id, const char *s, uint64_t out, char16_t colour) {
     std::u16string &t = g_text[id];
-    std::u16string n = utf16(ui_visual_order(s).c_str());
+    std::u16string n = ui_game_utf16(ui_visual_order(s).c_str());
     static const char16_t tag[] = {0x0e, 0, 3, 2};  // (then the colour)
     if (colour != 0xffff) n = std::u16string(tag, 4) + colour + n + std::u16string(tag, 4) + (char16_t)0xffff;
     if (t != n) t = n;
@@ -2948,7 +2929,7 @@ extern "C" int rt_pause_ach_button(void) { return 1; }
 extern "C" void rt_pause_ach_text(uint64_t str) {
     if (!rt_pause_ach_button()) return;
     std::u16string &t = g_text[MSG_PAUSE_ACH];
-    t = utf16(tr("Achievements"));
+    t = ui_game_utf16(tr("Achievements"));
     wr64(str, (uint64_t)(uintptr_t)t.c_str());
     wr32(str + 8, (uint32_t)t.size());  // (as the game counts it: the characters, not the terminator)
 }

@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "actor_spawn.h"
 #include "control.h"
 #include "cpu.h"
 #include "game_sites.h"
@@ -247,6 +248,11 @@ int items_count(void) {
 }
 const GameItem *items_at(int i) { return i >= 0 && i < items_count() ? &g_items[i] : NULL; }
 
+const char *items_actor_name(const char *actor) {
+    items_count();
+    return actor && atomic_load(&g_list_done) && g_nmsgs ? msg_name(actor) : NULL;
+}
+
 const GameItem *items_by_actor(const char *actor) {
     if (items_count() <= 0 || !g_all || !actor) return NULL;
     GameItem key = {.actor = actor};
@@ -303,6 +309,9 @@ static ItemResult g_result;
 static ItemResult g_results[64];  // the latest results, by their request's number (seq % 64: items_result_of)
 static pthread_mutex_t g_req_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static uint64_t g_chest_last_ns;
+static int g_chest_made;
+
 RT_ON_RESET(items_reset) {  // (what was asked for in the last boot isn't for this one)
     pthread_mutex_lock(&g_req_lock);
     for (int r = 0; r < g_nreq; r++) g_results[g_req[r].seq % 64] = (ItemResult){g_req[r].seq, -1, g_req[r].asked, 0};
@@ -310,6 +319,8 @@ RT_ON_RESET(items_reset) {  // (what was asked for in the last boot isn't for th
     atomic_store(&g_pending, 0);
     g_result = (ItemResult){g_seq, -1, 0, 0};
     pthread_mutex_unlock(&g_req_lock);
+    g_chest_last_ns = 0;
+    g_chest_made = 0;
 }
 
 unsigned items_requested(void) {
@@ -371,8 +382,7 @@ unsigned items_request_seq(int i, int count) { return request(items_at(i), i, co
 unsigned items_request_actor(const char *actor, int count) { return request(items_by_actor(actor), 0, count, 0, false); }
 
 bool items_chests_available(void) {
-    return g_site.actor_create && g_site.actor_creator && g_site.actor_create_heap && g_site.inst_params_vt &&
-           g_site.inst_params_init && g_site.inst_params_add && g_site.inst_params_add_string && g_site.player_info;
+    return actor_spawn_available();
 }
 
 unsigned items_request_chest(const char *actor, int place) {
@@ -410,12 +420,8 @@ uint32_t rt_item_get_scale(uint64_t safe_str, uint32_t value) {
     return scaled > 999 ? 999 : (uint32_t)scaled;
 }
 
-// A treasure chest with req's item in it, in front of Link: the amiibo drop's own (iron with gold), or with the
-// downloadable content set up, its EX chest (purple and gold). Made by the actor creation the amiibo drop makes its
-// chest with (tools/game_sites.py actor_create), its instance parameters
-// @P (where), @R (turned, in radians: its front to Link) and DropActor (what is in it). The game thread, from
-// rt_item_tick (its CPU state is put back after). Opening it is the game's own: with no room in the pouch the game
-// offers to drop something or leaves the item by the chest. false: no Link, or the creator didn't take the request.
+// Reward chests keep the amiibo drop's contents and placement, while sharing the
+// native actor builder with direct world requests.
 #define REWARD_CHEST "TBox_Field_Iron"
 #define REWARD_CHEST_DLC "TBox_Field_Iron_NoReaction_Aoc"
 static bool spawn_chest(Cpu *c, const Request *req, uint64_t sstr_vt) {
@@ -424,64 +430,22 @@ static bool spawn_chest(Cpu *c, const Request *req, uint64_t sstr_vt) {
     float link[3];
     memcpy(link, (const void *)(uintptr_t)(pinfo + 0x88), sizeof link);
     if (link[0] == 0 && link[1] == 0 && link[2] == 0) return false;
-    // ahead of Link along the camera (where the player looks), the chests of one reward side by side
     extern bool control_camera_angles(double *yaw, double *pitch);
     double yaw_deg = 0, pitch = 0;
     control_camera_angles(&yaw_deg, &pitch);
     double yaw = yaw_deg * 3.14159265358979 / 180, fx = sin(yaw), fz = cos(yaw);
-    // (the chests made close together: the first ahead, the next two to its sides, then a row further on)
-    static uint64_t last_ns;
-    static int made;
     uint64_t now_ns = plat_now_ns();
-    if (now_ns - last_ns > 10000000000ull) made = 0;
-    last_ns = now_ns;
-    int k = made++;
+    if (now_ns - g_chest_last_ns > 10000000000ull) g_chest_made = 0;
+    g_chest_last_ns = now_ns;
+    int k = g_chest_made++;
     double side = k % 3 == 1 ? 1.8 : k % 3 == 2 ? -1.8 : 0, ahead = 3.0 + 2.2 * (k / 3);
     float pos[3] = {(float)(link[0] + fx * ahead + fz * side), link[1] + 0.2f, (float)(link[2] + fz * ahead - fx * side)};
     float rot[3] = {0, (float)(yaw + 3.14159265358979), 0};
-
-    uint64_t buf = (c->sp - 0x800) & ~15ull;
-    uint8_t *m = (uint8_t *)(uintptr_t)buf;
-    memset(m, 0, 0x700);
-    uint64_t pack = buf, data = buf + 0x400;  // (the parameters' object: 0x10 of its own, then what the setup lays out)
-    // sead::SafeStrings (vtable, text) and their texts, after the parameters
-    struct { uint64_t ss; const char *text; } strs[] = {{0, "@P"}, {0, "@R"}, {0, "DropActor"}, {0, req->actor}};
-    uint64_t at = data;
-    for (size_t k = 0; k < sizeof strs / sizeof *strs; k++) {
-        size_t n = strlen(strs[k].text) + 1;
-        uint64_t text = at + 16;
-        memcpy((void *)(uintptr_t)text, strs[k].text, n);
-        *(uint64_t *)(uintptr_t)at = sstr_vt, *(uint64_t *)(uintptr_t)(at + 8) = text;
-        strs[k].ss = at;
-        at = (text + n + 15) & ~15ull;
-    }
-    uint64_t vpos = at, vrot = at + 16, name = at + 32;
-    memcpy((void *)(uintptr_t)vpos, pos, sizeof pos);
-    memcpy((void *)(uintptr_t)vrot, rot, sizeof rot);
-    const char *chest = getenv("SAVAGEWIND_REWARD_CHEST");  // (testing: another chest actor)
+    const char *chest = getenv("SAVAGEWIND_REWARD_CHEST");
     if (!chest || !*chest || strlen(chest) > 90) chest = fs_aoc_present(1) ? REWARD_CHEST_DLC : REWARD_CHEST;
-    memcpy((void *)(uintptr_t)name, chest, strlen(chest) + 1);
-
-    *(uint64_t *)(uintptr_t)pack = g_site.inst_params_vt + 0x10;  // (its vtable: the class's address, 0x10 in)
-    c->sp = buf;
-    c->x[0] = pack + 0x10;
-    guest_call(c, g_site.inst_params_init);
-    c->sp = buf, c->x[0] = pack + 0x10, c->x[1] = vpos, c->x[2] = strs[0].ss, c->x[3] = 12, c->x[4] = 4;
-    guest_call(c, g_site.inst_params_add);
-    c->sp = buf, c->x[0] = pack + 0x10, c->x[1] = vrot, c->x[2] = strs[1].ss, c->x[3] = 12, c->x[4] = 4;
-    guest_call(c, g_site.inst_params_add);
-    c->sp = buf, c->x[0] = pack + 0x10, c->x[1] = strs[3].ss, c->x[2] = strs[2].ss;
-    guest_call(c, g_site.inst_params_add_string);
-    uint64_t creator = *(volatile uint64_t *)(uintptr_t)g_site.actor_creator;
-    uint64_t holder = *(volatile uint64_t *)(uintptr_t)g_site.actor_create_heap;
-    if (!creator || !holder) return false;
-    c->sp = buf;
-    c->x[0] = creator, c->x[1] = name, c->x[2] = *(volatile uint64_t *)(uintptr_t)(holder + 0x28);
-    c->x[3] = 0, c->x[4] = pack, c->x[5] = 0, c->x[6] = 1;
-    guest_call(c, g_site.actor_create);
-    bool ok = c->x[0] & 1;
-    LOG("[items] %s in a chest at %.1f %.1f %.1f: %s\n", req->actor, pos[0], pos[1], pos[2], ok ? "made" : "refused");
-    return ok;
+    bool made = actor_spawn_native(c, chest, pos, rot, NULL, req->actor, sstr_vt);
+    LOG("[items] %s in a chest at %.1f %.1f %.1f: %s\n", req->actor, pos[0], pos[1], pos[2], made ? "made" : "refused");
+    return made;
 }
 
 // The game thread, every frame in play (tools/patches.py _item_tick: at a function's entry, so only its arguments are
@@ -489,6 +453,7 @@ static bool spawn_chest(Cpu *c, const Request *req, uint64_t sstr_vt) {
 // is; sstr_vt: sead::SafeString's vtable. The name and its SafeString go on the guest stack below sp.
 void rt_item_tick(Cpu *c, uint64_t get, uint64_t mgr, uint64_t sstr_vt) {
     { extern void rt_hearts_tick(Cpu *c); rt_hearts_tick(c); }
+    if (g_settings.actor_mgr_port) actor_spawn_tick(c, sstr_vt);
     if (!atomic_load_explicit(&g_pending, memory_order_relaxed)) return;
     Request req[32];
     pthread_mutex_lock(&g_req_lock);

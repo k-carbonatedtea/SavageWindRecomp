@@ -46,6 +46,225 @@ is not opened.
 Give a new command `CONTROL_READ` only when it reads state and nothing else: no memory or file writes, no input, no
 movement, nothing that ends or pauses the game.
 
+## ActorMgr
+
+In Savage Wind Configuration, open **General** and set **ActorMgr connection port** to an unused TCP port, for example `17777`, then press **Play**
+and load a save. The setting is stored as `actor_mgr_port` in `savagewind.ini`. Its default, `0`, disables ActorMgr.
+The game listens on `127.0.0.1` during that play session. The companion and developer sockets can use their own ports.
+
+Open **actor_sender.exe** and enter the launcher's port under **Connection and names**.
+A new workspace opens the tutorial on its first card. In an existing workspace,
+open **新手教学** in the sidebar to add the tutorial or return to your edited copy.
+Open the selected card's **教学** tab for its steps and the result to look for.
+Use **执行这张卡片** at the bottom of the chest card, then open the chest in
+front of Link to get an apple. In **参数**, select a different item for
+`DropActor` and run the card again to see what the new chest contains.
+
+In the second lesson, change the Bokoblin's starting Boko Club (`EquipItem1`)
+using the weapon picker. Later lessons cover enemy scanning, fixed-damage
+lightning, rain, dense fog, and returning weather and atmosphere to the game.
+Use **下一张教学卡** to browse the lessons. Run a card by itself to see its
+effect in the game. The deck controls at the top draw N distinct cards or
+run every card in list order. The **Adventure** deck also
+includes the original apple chest and triple-size Bokoblin presets.
+
+An Actor card stores its Actor ID, count, placement, rotation, scale and up to
+16 typed instance parameters. In **参数**, use **粘贴参数** to import one
+`Key: Value` per line. A trailing backslash is optional. For example:
+
+```text
+ArrowName: FireArrow\
+EquipItem1: Weapon_Bow_035\
+FortressEatPer: -1\
+IsWatchKeeping: true\
+RotAngle: 60.0
+```
+
+These rows become two strings, an integer, a boolean, and a float. You can
+also paste the block into a parameter name or value field. Matching keys
+are updated in place and new keys are appended. If a line is invalid, the
+editor reports its line number and keeps the card as it was.
+
+Changing `EquipItem1` on the Bokoblin card
+changes its weapon. Type an ID directly or open the picker beside the ID field
+and search by localized name or ID. It includes the game's item catalog, enemy
+names found by range scans and your external names. Each choice shows its Actor
+ID, so you can distinguish entries that share a name. Choosing a result fills
+the ID and keeps the other card settings.
+
+In the card's **Parameters** tab, a string value also has its own picker.
+For a monster's `EquipItem1`, choose a weapon category such as two-handed
+weapons, then search for the weapon by name or ID. For a chest's `DropActor`,
+search for the item the chest should contain. Selecting a result writes its
+Actor ID to that parameter. You can still type the value yourself. Choose
+**All** to include manually named custom Actors outside the game's categories.
+Both the names you enter and the scanned game names work offline.
+
+Add a lightning card to the same deck to target living enemies around Link.
+Each lightning card has its own radius, instant-defeat or fixed-damage mode,
+notification and shortcut. Run one card, draw N distinct cards, or run the whole
+deck in order. Actor cards submit their spawn counts to the game's creation
+queue. Lightning cards hit enemies present when the game processes the strike.
+The result reports queued Actors and lightning hits and defeats separately.
+
+Open **Weather deck** in the sidebar to get nine weather cards and three regional
+atmosphere cards. Draw one at random, edit the deck or add a weather card to an
+existing deck. Weather uses the game's own clear, cloudy, rain, heavy rain, snow,
+heavy snow, thunderstorm, thunder rain and sun shower modes. Regional atmospheres
+add a depth-dependent sand haze, dense fog or moving heat distortion to the Vulkan
+world view before the HUD. Each card changes one of these two settings. For
+example, run rain and then dense fog to keep both. When running all cards, the
+last weather and the last atmosphere in deck order take effect.
+
+Choose **Restore natural weather** to return weather control to the game, or
+**Restore regional atmosphere** to remove the visual effect. The editor also
+offers the two weather filters for suppressing rain or thunderstorms. Enable the
+card's notification to show a message in the top HUD. `{name}` inserts the
+selected option's display name.
+
+On game version 1.9.0 each enabled card can show one native banner at the top
+of the HUD after the game accepts at least one Actor. Leave the message empty for
+the localized default, enter literal text, or insert `{name}`, `{actor}` and
+`{count}` for the display name, Actor ID and accepted count. For example,
+`{name} ×{count}` displays the count even when it is one. Turn off the card's
+notification to spawn its Actors silently.
+
+The sender keeps its portable data beside `actor_sender.exe`. Copy these files
+with the executable to carry the configuration and names to another folder.
+
+| File | Contents |
+| --- | --- |
+| `decks.json` | Cards, decks, execution modes, keyboard shortcuts, port and tool settings. |
+| `actor-names.zh-CN.json` | Names you enter on a card or edit in this UTF-8 JSON file. |
+| `actor-names.scanned.json` | Actor IDs and localized names from game catalog reads and enemy scans, plus item categories when supplied by the game. |
+
+The quick picker can search both name files offline after a restart. A manual
+name takes display priority and the game's original name remains searchable.
+Older name-only caches still work. **Refresh from game** adds the game's
+categories to cached items and collects newly discovered names. On the first
+portable run, missing deck and manual-name files are imported independently
+from the previous user-profile directory. A manual name file can look like this:
+
+```json
+{
+  "TBox_Field_Iron": "补给宝箱",
+  "Enemy_Bokoblin_Junior": "营地守卫"
+}
+```
+
+On Windows, record a shortcut for a card or for a deck. The deck has one
+shortcut. Select the random or all tab to change what that shortcut and the
+Execute button do. Selecting a tab saves the choice without running the deck.
+If an older deck had two valid shortcuts, the sender keeps its random shortcut.
+If it had only a valid run-all shortcut, it keeps it and selects the all tab.
+Registered shortcuts work while the game has focus and the sender is running.
+F1–F12 are reserved, including combinations with modifiers. Windows also reserves
+some shortcuts and allows only one application to register a given combination.
+
+The sender sidebar has expandable groups for decks, game tools and the item
+catalog. Open the enemy scanner in **Game tools** to list living enemies in the
+loaded world within a three-dimensional radius of Link, sorted by distance in
+metres. The lightning tool checks the current positions again when you execute
+it. Choose a positive damage amount in game HP or instant defeat. The native
+lightning effect is placed at the affected enemy. The reply distinguishes
+matched, damaged and defeated enemies. An optional top HUD message accepts
+`{matched}`, `{hit}` and `{count}` (defeated).
+
+Open **Item catalog** to read the running game's current text language and
+inventory actors. Browse single-handed weapons, two-handed weapons, spears, bows,
+arrows, shields, armor or items. Search by name or Actor ID and use a selected
+entry as the current card's Actor. Variants sharing a translated name retain
+their own Actor IDs. The catalog includes game resources independently of what
+Link is currently carrying.
+
+The same ActorMgr port accepts the following one-line UTF-8 queries. Each
+returns one JSON line or an `ERROR` line. A strike runs once. If its connection
+closes before a reply, check the world before issuing another strike.
+
+```text
+SCAN 1 50
+STRIKE 1 50 100 @notice=%7Bhit%7D%20hit
+STRIKE 1 50 defeat
+CATALOG 1 0 0
+WEATHER 1 heavy_rain
+ATMOSPHERE 1 dense_fog
+ATMOSPHERE 1 region
+WEATHER 1 game
+```
+
+Scan results contain the Actor ID, localized name and distance. Strike results
+contain `matched`, `hit` and `killed`. Omitting `@notice` mutes that command.
+Catalog responses contain `generation`, `total` and up to 64 `items`. Request the
+next page using the returned generation and the number of entries already read.
+If the language or game session changes, start a fresh catalog at generation
+and offset zero.
+
+`WEATHER 1 <key>` accepts the same keys as the console's `weather` command.
+Its reply contains `weather`, `status` and, when available, the game's current
+weather in `now`. Status is `applied`, `filter_set`, `cutscene_deferred` or
+`released`. `ATMOSPHERE 1 <key>` accepts `sand_dust`, `dense_fog`,
+`heat_haze` and `region`. It returns `atmosphere` and `status`, either
+`applied` or `released`. Both commands require a playable world and accept
+`@notice=<percent-encoded UTF-8>` for an optional top HUD message.
+
+The desktop sender is maintained in the separate `SavageWindActorSender` repository.
+
+Each request is one ASCII line terminated by LF.
+The limit is 4096 bytes before LF, including the optional CR. Actor IDs use 1–63 ASCII letters, digits or underscores.
+ActorMgr accepts the following field order:
+
+```text
+SPAWN 1 <actor> <relative|world> <x> <y> <z> <rx> <ry> <rz> <sx> <sy> <sz> <count>
+SPAWN 2 <actor> <relative|world|front> <x> <y> <z> <rx> <ry> <rz> <sx> <sy> <sz> <count> [key=type:value ...]
+SPAWN 3 <actor> <relative|world|front> <x> <y> <z> <rx> <ry> <rz> <sx> <sy> <sz> <count> [key=type:value ...] [@notice=text] [@name=text] [@mute=true|false]
+```
+
+For example, `SPAWN 1 Item_Fruit_A relative 0 1 2 0 0 0 1 1 1 1` requests one apple a metre above Link and two
+metres along the world's +Z axis. `world` uses absolute game coordinates. Rotation is in degrees about X, Y and Z.
+Scale is a positive multiplier on each axis (`1 1 1` for original size). Count is 1–32 at the same requested
+position. With `front`, X is right, Y is up and Z is forward
+from Link, along the camera's horizontal viewing direction at the time of creation. With unit scale the game uses the
+Actor's original size. On game version 1.9.0, held weapons inherit their ActorMgr-spawned holder's
+scale multiplier. This requires the matching locally generated game library. When upgrading an existing
+installation, use the updated generator and let the launcher rebuild the game code.
+
+Use protocol 2 for instance parameters. Each key accepts `string`, `i32`, `float`, `bool` (`true` or `false`) or
+`vec3` (three comma-separated numbers). Which keys have an effect depends on the Actor. For example, the chest's
+`DropActor` selects its contents and a Bokoblin's `EquipItem1` selects its weapon. To create a chest containing an apple, send this line followed by LF:
+
+```text
+SPAWN 2 TBox_Field_Iron front 0 0.2 3 0 0 0 1 1 1 1 DropActor=string:Item_Fruit_A
+```
+
+Protocol 3 adds optional notice metadata independently of the Actor parameters. `@notice` is a literal message
+or a template with `{name}` (display name), `{actor}` (Actor ID), and `{count}` (the number accepted by the native
+creator). Unknown placeholders remain literal. `@name` supplies a display name, preferred to the game's localized
+Actor-name lookup and the Actor ID fallback. `@mute=true` suppresses the game notice for this request. Without a
+custom message, the existing localized summoning message and count suffix are used. Percent signs are literal text;
+custom text is never treated as a printf format. Metadata text uses the same percent-encoded UTF-8 bytes as string
+parameters: for example `{name} ×{count}` becomes `%7Bname%7D%20%C3%97%7Bcount%7D`. Notice text may contain up to 511
+UTF-8 bytes, and a display name up to 127; both exclude NUL. The complete request still fits the 4096-byte limit.
+The HUD shortens expanded banners beyond 511 UTF-16 units with an ellipsis. The Rust sender selects protocol 3 only when notice metadata is set,
+and keeps the existing protocol 1/2 messages otherwise. The native HUD plays enabled notices in creation order, keeping later cards in
+a host-side backlog while a banner is active; leaving the world or rebooting clears that backlog.
+
+Each request accepts up to 16 distinct keys of 1–47 ASCII letters, digits or underscores. A string can hold up
+to 95 UTF-8 bytes. The sender escapes spaces, percent signs and non-ASCII bytes as `%HH` on the wire.
+For example, encode the string `two words` as `Label=string:two%20words` in a raw
+request. The native parameter buffer holds 192 bytes for the transform and all
+parameters together. If a request would exceed the limit and all three rotation
+angles are zero, the game can use its initial orientation, saving 21 bytes.
+Non-unit scale uses 21 additional bytes. The sender checks the full request
+before execution and reports when the selected parameters and transform exceed
+the available space.
+
+Read one newline-terminated reply per request. `QUEUED` acknowledges that the game accepted the request into its
+queue. Link's update calls the native Actor creator, which can still refuse an unknown Actor ID or an unavailable
+resource. The game log records the native creator's decision. A valid request that the game cannot queue gets
+`ERROR <reason>`, and the client can keep using the connection. Malformed input receives an error and closes
+the connection, discarding any following lines. If the connection is lost before the acknowledgment arrives,
+resending can create a duplicate.
+
 ## The in-game console
 
 The same commands can be typed in the game: press the key below Esc, left of 1 (`), or the key you bound to Console.

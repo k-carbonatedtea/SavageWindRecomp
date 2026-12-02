@@ -1,6 +1,7 @@
 // Native full-inventory replacement for the verified BOTW 1.9.0 layout.
 #include <inttypes.h>
 #include "quick_replace.h"
+#include "actor_mgr.h"
 #include "settings.h"
 #include "quick_drop_action.h"
 #include <stdatomic.h>
@@ -1200,6 +1201,7 @@ static void replace_pending_tick(Cpu *c, uint64_t manager, GuestFn native) {
 }
 
 void rt_quick_replace_tick(Cpu *c, GuestFn native) {
+    if (g_settings.actor_mgr_port) actor_mgr_world_tick(c);
     uint64_t manager = c->x[0];
     if (!replace_range(manager, 0x64c60)) { native(c); return; }
     if (replace_retry_until && (renderer_present_count() >= replace_retry_until || !replace_ground_target(c, false))) {

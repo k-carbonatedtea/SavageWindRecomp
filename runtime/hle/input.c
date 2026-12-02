@@ -32,6 +32,7 @@
 #include "../quick_drop_action.h"
 
 extern bool freecam_active(void);
+extern void freecam_key(int scancode, bool down);
 
 enum {
     BTN_A = 0, BTN_B, BTN_X, BTN_Y, BTN_LSTICK, BTN_RSTICK, BTN_L, BTN_R, BTN_ZL, BTN_ZR, BTN_PLUS, BTN_MINUS,
@@ -51,7 +52,7 @@ static uint64_t unconsumed_buttons(uint64_t buttons) {
 
 static _Atomic int map_key_x,map_key_y;
 void input_pc_map_axes(float out[2]) { out[0]=map_key_x;out[1]=map_key_y; }
-static _Atomic uint64_t escape_buttons;
+static _Atomic uint64_t escape_buttons, mouse_back_buttons;
 static _Atomic bool pc_menu_active;
 // Quick inventory replacement's selector (runtime/quick_replace.c) takes the left click as A (replace) and the right
 // click as B (Back). The selector stamps every frame it is open (input_replace_mouse); a click pressed while that stamp
@@ -83,8 +84,14 @@ static uint64_t pc_bow_sample(void) {
 }
 // Main thread: Esc opens inventory in play and backs out of an existing menu.
 // Keep its release independent of the current screen and of player bindings.
-void input_pc_escape(bool down) {
-    escape_buttons = down ? 1ull << (pc_menu_active ? BTN_B : BTN_PLUS) : 0;
+static uint64_t back_buttons(bool down) {
+    return down ? 1ull << (pc_menu_active ? BTN_B : BTN_PLUS) : 0;
+}
+void input_keyboard_escape(bool down) {
+    escape_buttons = back_buttons(down);
+}
+void input_pc_escape(bool down) {  // the menu pointer's right mouse button (pc_cursor.c)
+    mouse_back_buttons = back_buttons(down);
 }
 static _Atomic int32_t key_lx, key_ly, key_rx, key_ry, pad_lx, pad_ly, pad_rx, pad_ry;
 static _Atomic int32_t menu_lx, menu_ly;
@@ -116,8 +123,13 @@ static bool profiler_key_available(void) {
 // The gyro keys work: in a shrine apparatus (runtime/pc_gyro_scene.c) with Controls > Shrine keyboard gyro on
 static bool pc_gyro_enabled(void) { return g_settings.pc_gyro && pc_gyro_keyboard_active(); }
 
+static bool function_key(int sc) {
+    return sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F12;
+}
+
 static int held_key(int sc) {
     if (sc > BIND_MOUSE && sc <= BIND_MOUSE_LAST) return mouse_down[sc - BIND_MOUSE];
+    if (g_settings.keyboard_function_keys_only && !function_key(sc)) return 0;
     return sc > 0 && sc < SDL_SCANCODE_COUNT && (keys_down[sc] || test_keys[sc]);
 }
 
@@ -297,7 +309,7 @@ void input_reset(void) {
     pad_lx = pad_ly = pad_rx = pad_ry = 0;
     act_publish(~0ull, 0);
     consumed_buttons = 0;
-    escape_buttons = 0;
+    escape_buttons = mouse_back_buttons = 0;
     pc_bow_wanted = false;
     memset(keys_down, 0, sizeof keys_down);
     memset(mouse_down, 0, sizeof mouse_down);
@@ -563,6 +575,20 @@ static void window_focus(bool focused) {
     recompute_pad();  // release cached controls on loss; sample current controls on return
 }
 void input_focus_update(SDL_Window *w) {
+    static bool limited;
+    if (limited != g_settings.keyboard_function_keys_only) {
+        limited = g_settings.keyboard_function_keys_only;
+        if (limited) {
+            escape_buttons = 0;
+            bool camera = freecam_active();
+            for (int sc = 0; sc < SDL_SCANCODE_COUNT; sc++) {
+                if (function_key(sc)) continue;
+                keys_down[sc] = 0;
+                if (camera) freecam_key(sc, false);
+            }
+            recompute_keyboard();
+        }
+    }
     window_focus(w && (SDL_GetWindowFlags(w) & SDL_WINDOW_INPUT_FOCUS));
 }
 bool input_window_focused(void) {
@@ -629,6 +655,12 @@ static bool test_event(const SDL_Event *e) {
 // SAVAGEWIND_NO_USER_INPUT=1, on by default whenever SAVAGEWIND_INPUT is set (or SAVAGEWIND_HOST_INPUT /
 // SAVAGEWIND_BIND_TEST; SAVAGEWIND_NO_USER_INPUT=0 lets it through again).
 bool input_user_blocked(const SDL_Event *e) {
+    if (g_settings.keyboard_function_keys_only) {
+        if (e->type == SDL_EVENT_KEY_DOWN && !function_key(e->key.scancode)) return true;
+        if (e->type == SDL_EVENT_TEXT_INPUT || e->type == SDL_EVENT_TEXT_EDITING ||
+            e->type == SDL_EVENT_TEXT_EDITING_CANDIDATES) return true;
+        // A release still clears a key held when the setting changed.
+    }
     if (test_event(e)) return false;  // synthetic events are also usable in unattended tests
     if (!win_focused) switch (e->type) {
     case SDL_EVENT_GAMEPAD_AXIS_MOTION: case SDL_EVENT_GAMEPAD_BUTTON_DOWN: case SDL_EVENT_GAMEPAD_BUTTON_UP:
@@ -764,7 +796,7 @@ void input_handle_event(const SDL_Event *e) {
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP:
         {   // Home: the free camera (hle/freecam.c; F7 is fly mode's default); while it is on, keys move it, not Link
-            extern void freecam_toggle(void), freecam_key(int scancode, bool down);
+            extern void freecam_toggle(void);
             if (e->type == SDL_EVENT_KEY_DOWN && e->key.scancode == SDL_SCANCODE_HOME && !e->key.repeat) {
                 freecam_toggle();
                 memset(keys_down, 0, sizeof keys_down);  // (Link stops; held keys don't carry over either way)
@@ -1172,7 +1204,7 @@ uint64_t input_buttons_now(void) {
     uint64_t raw = muted ? 0 : key_buttons | pad_buttons;
     if (!muted && !ui_menu_active() && !pc_cursor_active())
         raw = act_gameplay_buttons(raw, game_key, host_buttons);
-    uint64_t b = raw | (muted ? 0 : escape_buttons) | script_buttons;
+    uint64_t b = raw | (muted ? 0 : escape_buttons | mouse_back_buttons) | script_buttons;
     control_input_apply(&b, NULL, NULL, NULL, NULL);
     return b;
 }
@@ -1257,7 +1289,7 @@ static void fill_state(Cpu *c) {
     uint64_t bow = pc_bow_sample();
     bool in_menu = menu || ui_menu;
     uint64_t raw = menu ? 0 : (in_menu ? (key_buttons | pad_buttons) : act_gameplay_buttons(key_buttons | pad_buttons, game_key, host_buttons));
-    uint64_t b = raw | (menu ? 0 : escape_buttons | bow) | script_buttons;
+    uint64_t b = raw | (menu ? 0 : escape_buttons | mouse_back_buttons | bow) | script_buttons;
     if (!menu) b |= auto_continue_buttons(b);  // (not while the overlay has the controls)
     b=pc_cursor_buttons(b);
     // (Accessibility toggles: a menu, a cutscene or a talk lets go, so the shield or the bow isn't still up after it)

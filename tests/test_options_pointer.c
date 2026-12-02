@@ -20,6 +20,8 @@ uint64_t renderer_present_count(void){return frame;}
 static bool test_menu_ui=true;
 bool framepace_menu_ui(void){return test_menu_ui;}
 bool framepace_title_ui(void){return false;}
+static bool test_in_event;
+bool framepace_in_event(void){return test_in_event;}
 float output_map_extra_y(void){return 0;}
 static float test_shape=1;
 float output_view_shape(void){return test_shape;}
@@ -361,6 +363,7 @@ int main(void) {
     pause_extra=0;
     ST64(sa+8*0x37,header);click_pending=true;
     assert(!pause_headers(&cpu,screen,sa,0x45)&&click_pending);
+    ST64(sa+8*0x2f,0);ST64(sa+8*0x37,0);
     // Responses on the other cursor channel must still block text advance.
     dialogue_active=true;ST64(header,0x7001d4ed48ull);ST64(sa+8*0x4a,header);
     ST64(header+0x90,node+0x40);ST32(header+0x9c,0x40);ST64(node+0x48,header+0x88);
@@ -385,24 +388,31 @@ int main(void) {
     rt_pc_cursor_manager(&cpu,0x7000f57da8,0x7000123404);
     assert(!click_pending&&(pc_cursor_buttons(0)&1));
     now+=60000000;assert(!(pc_cursor_buttons(0)&1));
-    // Text speed options: Fast holds Button B (bit 1) when no response choices are open.
+    // Fast emits a brief B edge after a quarter second of typing in an event.
     g_settings.text_speed = TEXT_SPEED_FAST;
+    test_in_event=true;ST32(header+0x368,1);*(float*)(header+0x798)=7.0f;
     ST8(header+0xfe,2); pc_cursor_frame(); assert(dialogue_active);
+    assert(!(pc_cursor_buttons(0)&3));
+    *(float*)(header+0x798)=7.5f;pc_cursor_frame();
     assert(pc_cursor_buttons(0) & 2);
-    // Response buttons suppress Fast button injection so choices are not dismissed.
-    ST64(header+0x90,node+0x40); pc_cursor_frame();
+    now+=60000000;assert(!(pc_cursor_buttons(0)&3));
+    // Once the line has finished, response choices receive the player's input.
+    ST32(header+0x368,2);ST64(header+0x90,node+0x40); pc_cursor_frame();
     assert(!(pc_cursor_buttons(0) & 2));
     ST64(header+0x90,header+0x88); pc_cursor_frame();
-    // Instant mode pulses confirm (Button A) when dialogue begins.
+    // Instant also pulses B, after the first native typing frame; it never
+    // injects A or presses B continuously while the native clock stands still.
     g_settings.text_speed = TEXT_SPEED_INSTANT;
     pc_cursor_reset();
+    ST32(header+0x368,1);*(float*)(header+0x798)=0;
     ST8(header+0xfe,2); pc_cursor_frame(); assert(dialogue_active);
-    assert(!(pc_cursor_buttons(0) & 1));
-    now += 120000000;
-    assert(pc_cursor_buttons(0) & 1);
+    assert(!(pc_cursor_buttons(0) & 3));
+    *(float*)(header+0x798)=1;pc_cursor_frame();assert((pc_cursor_buttons(0)&3)==2);
     now += 60000000;
-    assert(!(pc_cursor_buttons(0) & 1));
-    g_settings.text_speed = TEXT_SPEED_NORMAL;
+    pc_cursor_frame();assert(!(pc_cursor_buttons(0) & 3));
+    test_in_event=false;*(float*)(header+0x798)=7;pc_cursor_frame();
+    assert(!(pc_cursor_buttons(0)&3));
+    g_settings.text_speed = TEXT_SPEED_NORMAL;ST32(header+0x368,0);
     ST8(header+0xfe,0);pc_cursor_frame();assert(!dialogue_active);
     // Preview gestures must never inject ZL or directional buttons.
     held=true;pointer_keyboard_input=false;

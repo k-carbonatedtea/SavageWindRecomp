@@ -39,6 +39,7 @@
 #include "../renderer.h"
 #include "../../settings.h"
 #include "../../color_grade.h"
+#include "../../region_atmosphere.h"
 #include "../../colour_vision.h"
 #include "../output_scale.h"
 #include "framegen.h"
@@ -93,6 +94,8 @@ static uint64_t upload_unflushed;
 static uint64_t stat_sets, stat_sets_reused;  // descriptor sets asked for / shared with an identical one
 static struct { NvnTexture *t; TexBackend *img; float sx, sy; } scene_up;
 static NvnTexture *scene_depth;
+static int scene_atmosphere;
+static struct { uint64_t frame; float near_plane, far_plane; } atmosphere_view = {.frame = UINT64_MAX};
 // SAVAGEWIND_VK_PROF=1: render-thread time per category in the fps log (exec = whole command lists, draw = draw(),
 // sets = descriptor sets incl. cbuf copies, vtx = index scan + vertex copies, submit = vkQueueSubmit2)
 static int prof = -1;
@@ -7385,6 +7388,8 @@ void vk_exec_reset(void) {
     g_cs_n = 0;
     gcopy_gen++;
     scene_depth = NULL;
+    scene_atmosphere = REGION_NATURAL;
+    atmosphere_view.frame = UINT64_MAX;
     scene_up.t = NULL;
     hc_free();  // (before the import goes: the copy mirrors it)
     if (gmem_buf) {
@@ -10857,8 +10862,9 @@ static VkPipelineLayout post_layout;
 static VkDescriptorSetLayout post_set_layout;
 
 static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
-    static struct { const char *fs; VkFormat f; VkPipeline p; } cache[16];
-    for (int i = 0; i < 16; i++) if (cache[i].p && cache[i].fs == fs && cache[i].f == fmt) return cache[i].p;
+    typedef struct PostPipeline { const char *fs; VkFormat f; VkPipeline p; struct PostPipeline *next; } PostPipeline;
+    static PostPipeline *cache;
+    for (PostPipeline *c = cache; c; c = c->next) if (c->fs == fs && c->f == fmt) return c->p;
     if (!post_layout) {
         VkDescriptorSetLayoutBinding b[3];
         for (uint32_t i = 0; i < 3; i++)
@@ -10897,15 +10903,18 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
                                        .pColorBlendState = &cb, .pDynamicState = &dy, .layout = post_layout};
     VkPipeline p;
     VK_CHECK(vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p));
-    for (int i = 0; i < 16; i++) if (!cache[i].p) { cache[i].fs = fs; cache[i].f = fmt; cache[i].p = p; break; }
+    PostPipeline *entry = malloc(sizeof *entry);
+    if (!entry) FATAL("out of memory caching a post pipeline");
+    *entry = (PostPipeline){fs, fmt, p, cache};
+    cache = entry;
     return p;
 }
 
 // Post image `i` at w x h in format f (kept until the size or format changes). 0, 1: SMAA edges / weights, 2: SMAA
 // output, 3, 4: FSR EASU / RCAS of the presented image; 5, 6: FSR EASU / RCAS of the 3D scene, 7: its CAS
 // sharpening (scene_post), 32: its colour grading, 33: the map background before cursor UI, 34: its DLSS output,
-// 35: DLSS's motion vectors (dlss_scene).
-enum { POST_IMAGES = 36 };  // (mvec: 8 the object vectors, 9 the debug view, 10 the motion vectors, 11 / 12 TAA's
+// 35: DLSS's motion vectors (dlss_scene), 36: the optional regional atmosphere before the HUD.
+enum { POST_IMAGES = 37 };  // (mvec: 8 the object vectors, 9 the debug view, 10 the motion vectors, 11 / 12 TAA's
                             //  history; FSR 3: 13 its output, 14 the depth, 15 the reactive mask; 16-31 TAA: mvec_taa)
 static TexBackend *post_image_ex(int i, uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags extra);
 static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) { return post_image_ex(i, w, h, f, 0); }
@@ -11015,6 +11024,8 @@ static VkImageView smaa_lut(int i) {
 
 // One post pass (outside the window image's rendering): srcs (bindings 0..n-1) -> dst, fragment shader `fs`.
 // clear: start from zero (SMAA's edge pass only writes edge pixels; its weights / output read them).
+static const char atmosphere_shader[] = "region_atmosphere.frag";
+
 static void post_pass_pc(VkCommandBuffer cb, const char *fs, const VkImageView *srcs, int n, TexBackend *dst, const float *pc,
                          uint32_t pc_bytes, bool clear) {
     VkPipeline pipe = post_pipeline(fs, dst->format);  // (before the rendering begins: created inside it, the NVIDIA driver crashed)
@@ -11032,7 +11043,8 @@ static void post_pass_pc(VkCommandBuffer cb, const char *fs, const VkImageView *
     VkDescriptorImageInfo ii[3];
     VkWriteDescriptorSet w[3];
     for (int i = 0; i < n; i++) {
-        ii[i] = (VkDescriptorImageInfo){vk_default_sampler(true), srcs[i], VK_IMAGE_LAYOUT_GENERAL};
+        bool linear = i != 1 || fs != atmosphere_shader;  // (regional atmosphere binding 1 is unfiltered scene depth)
+        ii[i] = (VkDescriptorImageInfo){vk_default_sampler(linear), srcs[i], VK_IMAGE_LAYOUT_GENERAL};
         w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = (uint32_t)i,
                                       .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                       .pImageInfo = &ii[i]};
@@ -11418,11 +11430,12 @@ static void scene_post(Prog *pr, CmdRec *r) {
     if (grade_frame != renderer_present_count()) {
         grade_frame = renderer_present_count();
         grade = grade_wanted(&lut, gpc);
+        scene_atmosphere = region_atmosphere_current();
     }
     bool fsr3 = fsr_on && rt_fsr3() && mvec_enabled();  // (FSR 3 / 4: their own sharpening, RCAS, in place of CAS)
     bool xess = fsr_on && rt_xess() && mvec_enabled();  // (XeSS: the same inputs, its own anti-aliasing)
     if (!fsr3 && !xess && !dlss) rt_jitter_set_phases(8);  // (theirs: set by fsr3_scene, dlss_scene)
-    if (!dlss && !fsr && !cas && !taa && !fsr3 && !xess && !grade) return;
+    if (!dlss && !fsr && !cas && !taa && !fsr3 && !xess && !grade && !scene_atmosphere) return;
     NvnTexture *t = scene_composite(pr, r), *rt = st.rt.ncolor ? st.rt.color[0] : NULL;
     if (!t) return;
     const float *vp = st.viewport[0];
@@ -11433,6 +11446,9 @@ static void scene_post(Prog *pr, CmdRec *r) {
     if (oh > 16384) oh = 16384;
     {
         TexBackend *b = vk_tex(t, false);
+        TexBackend *depth = scene_atmosphere && scene_depth ? scene_depth->backend : NULL;
+        if (depth && (depth->drawn_frame != renderer_present_count() || !(depth->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ||
+                      depth->samples != 1 || depth->width != b->width || depth->height != b->height)) depth = NULL;
         // (else at its size in the window already; FSR 3: FSR 1 for a frame it can't do, its first)
         bool smaller = ow > b->width + 1 || oh > b->height + 1;
         bool up = (fsr || fsr3 || xess) && smaller;
@@ -11444,7 +11460,7 @@ static void scene_post(Prog *pr, CmdRec *r) {
         static const char *bias_env = (const char *)1;  // (testing) SAVAGEWIND_MIP_BIAS=<levels>: in place of that
         if (bias_env == (const char *)1) bias_env = getenv("SAVAGEWIND_MIP_BIAS");
         if (bias_env && (taa || fsr3 || xess || dlss)) scene_mip_bias = (float)atof(bias_env);
-        if (!up && !dlss && !cas && !taa && !fsr3 && !xess && !grade) return;
+        if (!up && !dlss && !cas && !taa && !fsr3 && !xess && !grade && !depth) return;
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(g_vk.phys, b->format, &fp);
         if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return;
@@ -11468,7 +11484,7 @@ static void scene_post(Prog *pr, CmdRec *r) {
             out = f3;
             w = ow; h = oh;
             up = cas = false;
-        } else if (!up && !dlss && !cas && !taa && !grade) {
+        } else if (!up && !dlss && !cas && !taa && !grade && !depth) {
             // (xess is not in this test: when it is the mode in use, frs3_scene returning nothing means the frame had
             // no motion vectors yet - the first one after switching to it - and the game's own composite is drawn
             // instead. Leaving the function here with no output image set crashed on the next draw that sampled the
@@ -11515,6 +11531,19 @@ static void scene_post(Prog *pr, CmdRec *r) {
             out = c;
         }
         vk_full_barrier(cb);
+        if (depth) {
+            // Run on the resolved 3D image, before UI composition. Temporal upscalers keep their unmodified history.
+            bool have_camera = atmosphere_view.frame == renderer_present_count();
+            float near_plane = have_camera ? atmosphere_view.near_plane : 0.1f;
+            float far_plane = have_camera ? atmosphere_view.far_plane : 5000.0f;
+            float seconds = (float)(SDL_GetTicks() % 3600000) * 0.001f;
+            float pc[8] = {(float)w, (float)h, near_plane, far_plane, (float)scene_atmosphere, seconds};
+            VkImageView inputs[2] = {src, vk_image_view(depth, VK_IMAGE_VIEW_TYPE_2D, depth->format,
+                                                       0, 1, 0, 1, id, VK_IMAGE_ASPECT_DEPTH_BIT)};
+            out = post_image(36, w, h, out ? out->format : b->format);
+            gp_mark(cb, "regional atmosphere");
+            post_pass(cb, atmosphere_shader, inputs, 2, out, pc, false);
+        }
         {   // (debug) SAVAGEWIND_SCENE_POST_DUMP=<frame> (counted as SAVAGEWIND_SHOT_AT): that frame's scene, its EASU
             // and its RCAS output
             extern uint64_t framepace_script_frame(uint64_t presented);
@@ -11639,13 +11668,20 @@ static void fg_before_draw(void) {
 }
 
 static void fg_draw(Prog *pr, CmdRec *r) {
-    if (!g_fg_want && !dlss_wanted() && !rt_xess()) return;  // (DLSS's and XeSS's camera vectors: dlss_scene and
-                                                             //  fsr3_scene's XeSS branch make them the same way)
+    bool track_camera = g_fg_want || dlss_wanted() || rt_xess();
+    bool read_planes = scene_atmosphere && atmosphere_view.frame != renderer_present_count();
+    if (!track_camera && !read_planes) return;
     if (st.rt.depth && vk_texture_scale_group(st.rt.depth) == RS_SCENE) {
         Range u = st.ubuf[0][0];
         const float *f = (const float *)(uintptr_t)u.addr;
         if (u.addr && u.size >= FG_CAMERA_FLOATS * 4 && f[40] == 0 && f[41] == 0 && f[42] == -1 && f[43] == 0 &&
             f[57] > 10001 && f[56] > 0) {
+            if (read_planes) {
+                atmosphere_view.frame = renderer_present_count();
+                atmosphere_view.near_plane = f[56];
+                atmosphere_view.far_plane = f[57];
+            }
+            if (!track_camera) return;
             int i = 0;
             while (i < fg.ncand && (fg.cand[i].depth != st.rt.depth || fg.cand[i].cb != u.addr)) i++;
             if (i == fg.ncand && i < 4) {

@@ -29,6 +29,7 @@
 #include "hle.h"
 #include "kernel.h"
 #include "control.h"
+#include "actor_mgr.h"
 #include "cli.h"
 #include "launch_flags_boot.h"
 
@@ -582,7 +583,9 @@ int main(int argc, char **argv) {
 #endif
         { extern void launcher_swmm_mods_apply(void); launcher_swmm_mods_apply(); }  // (SWMM+'s mods: runtime/ui/launcher.mm)
         boot(root);
+        actor_mgr_start(g_settings.actor_mgr_port);
         int kind = ui_run();  // window and input on the main thread; returns when a reboot is requested
+        actor_mgr_stop();
         teardown();
         sc_lock_drop(save_lock);
         mode = kind == RT_REBOOT_TITLE ? LAUNCHER_CONFIG : LAUNCHER_NONE;
