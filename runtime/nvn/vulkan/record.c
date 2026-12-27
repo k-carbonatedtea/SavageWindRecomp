@@ -9,7 +9,8 @@
 //
 // Shared state and how it is protected (T = the translating thread(s), one at a time under gpu_lock; R = the recorder):
 //   ring bytes          written by T before `head` is published (release), read by R after it loads `head`
-//                       (acquire); reused by T only past `tail` (R's release store after each packet, T's acquire)
+//                       (acquire); reused by T only past `tail` (R's release store after each packet, T's acquire;
+//                       opt rec_tail: R's store after each run of packets and every 64 KB of one)
 //   head / tail         _Atomic; the only hand-off. `wpos` (T's unpublished end) is T's alone
 //   wake-up             R sets `asleep` under `mu` and re-checks `head` before waiting on cv_work (seq_cst stores and
 //                       loads on both sides: no lost wake-up); T signals only when it sees `asleep`
@@ -31,6 +32,7 @@
 //   stats               RecStats: T's fields plain, R's and the waits' _Atomic relaxed adds; read by T
 //   profiling           the profiler's markers (runtime/prof.h): the recorder thread's batches and submits, T's waits on it
 #include "record.h"
+#include "dummy_depth.h"
 #include "vk13.h"
 #include "mvec.h"
 #include "../../prof.h"
@@ -42,6 +44,8 @@
 #include <time.h>
 
 #include "../../platform.h"
+#include "../../perfcount.h"
+#include "../../benchopt.h"
 
 // ================================================================== the ring
 typedef void (*PktFn)(const void *args);
@@ -69,7 +73,11 @@ static pthread_cond_t cv_work = PTHREAD_COND_INITIALIZER, cv_done = PTHREAD_COND
 static _Atomic int asleep;
 static _Atomic int done_waiters;  // threads inside a cv_done wait (WAIT_DONE): R broadcasts only when there are any
 static _Atomic uint64_t submitted;
-static int on = -1;  // 1: the thread records, 0: calls at once, -1: not started
+static _Atomic int on = -1;  // 1: the thread records, 0: calls at once, -1: not started (rec_stop clears it from the exiting thread)
+static _Atomic bool rec_stopping;  // (exit) rec_stop(): drain published packets, then leave
+static _Atomic bool rec_exited;    // the recorder has left the loop
+// (exit) the recorder is on its way out: packets published after it may never run, so its waiters let go
+static bool rec_leaving(void) { return atomic_load_explicit(&rec_stopping, memory_order_acquire); }
 static bool prof, prof_enq;  // SAVAGEWIND_VK_PROF; the time queuing each packet only when it isn't 2 (two clock reads a packet)
 static _Atomic uint64_t r_busy_ns, r_wakeups, r_submit_ns;
 static _Atomic uint64_t a_seq_waits, a_seq_wait_ns;  // (waits from any thread)
@@ -135,7 +143,7 @@ static void wait_room(uint64_t need) {
     SW_ZONE("recorder ring full");
     uint64_t t0 = NOW();
     pthread_mutex_lock(&mu);
-    WAIT_DONE(T.wpos + need - atomic_load_explicit(&tail_end.v, memory_order_acquire) > ring_cap, 1000000);
+    WAIT_DONE(!rec_leaving() && T.wpos + need - atomic_load_explicit(&tail_end.v, memory_order_acquire) > ring_cap, 1000000);
     pthread_mutex_unlock(&mu);
     T.st.full_waits++;
     T.st.full_ns += NOW() - t0;
@@ -197,6 +205,36 @@ static uint64_t spin_for_work(uint64_t t) {  // the published end once it moves 
     }
 }
 
+// run every packet published up to h, in order; the new recorded end (a packet's args are its own bytes)
+#define TAIL_EVERY (64u << 10)  // (opt rec_tail) bytes recorded before R stores `tail` within a run of packets
+static uint64_t run_packets(uint64_t t, uint64_t h) {
+    if (!OPT_ON(REC_TAIL)) {
+        while (t != h) {
+            const PktHdr *p = (const PktHdr *)(ring + (t & (ring_cap - 1)));
+            if (p->fn) p->fn(p + 1);
+            t += p->size;
+            atomic_store_explicit(&tail_end.v, t, memory_order_release);
+        }
+        return t;
+    }
+    // (opt rec_tail) `tail` stored once the run is done, not after every packet: T reads it only when the ring looks
+    // full (wait_room) and its waiters (rec_drain, a full ring) are woken by notify_done after the run. Every 64 KB too,
+    // with a wake-up, so a T waiting for room in a small ring doesn't wait for the whole run
+    uint64_t stored = t;
+    while (t != h) {
+        const PktHdr *p = (const PktHdr *)(ring + (t & (ring_cap - 1)));
+        if (p->fn) p->fn(p + 1);
+        t += p->size;
+        if (t - stored >= TAIL_EVERY) {
+            atomic_store_explicit(&tail_end.v, t, memory_order_release);
+            stored = t;
+            notify_done();
+        }
+    }
+    atomic_store_explicit(&tail_end.v, t, memory_order_release);
+    return t;
+}
+
 static void *run(void *arg) {
     (void)arg;
     is_recorder = true;
@@ -212,21 +250,25 @@ static void *run(void *arg) {
         } else if (h == t) {
             pthread_mutex_lock(&mu);
             atomic_store_explicit(&asleep, 1, memory_order_seq_cst);
-            while ((h = atomic_load_explicit(&head_end.v, memory_order_seq_cst)) == t) pthread_cond_wait(&cv_work, &mu);
+            // checked here too: rec_stop broadcasts cv_work with nothing published, so head would not move
+            while ((h = atomic_load_explicit(&head_end.v, memory_order_seq_cst)) == t &&
+                   !atomic_load_explicit(&rec_stopping, memory_order_seq_cst)) pthread_cond_wait(&cv_work, &mu);
             atomic_store_explicit(&asleep, 0, memory_order_relaxed);
             pthread_mutex_unlock(&mu);
             ADD(r_wakeups, 1);
         }
         uint64_t t0 = prof ? NOW() : 0;
         SW_ZONE("record packets");
-        while (t != h) {
-            const PktHdr *p = (const PktHdr *)(ring + (t & (ring_cap - 1)));
-            if (p->fn) p->fn(p + 1);
-            t += p->size;
-            atomic_store_explicit(&tail_end.v, t, memory_order_release);
-        }
+        t = run_packets(t, h);
         if (prof) ADD(r_busy_ns, NOW() - t0);
         notify_done();  // caught up: drains and waiters
+        // (exit) rec_stop() asked to leave: run what is published first, so the drain is really in the driver before vkDeviceWaitIdle
+        if (atomic_load_explicit(&rec_stopping, memory_order_acquire)) {
+            t = run_packets(t, atomic_load_explicit(&head_end.v, memory_order_acquire));
+            atomic_store_explicit(&rec_exited, true, memory_order_release);
+            notify_done();
+            return NULL;
+        }
     }
     return NULL;
 }
@@ -238,7 +280,7 @@ void rec_init(void) {
     {
         const char *sp = getenv("SAVAGEWIND_VK_RECORDER_SPIN");
         long us = sp ? atol(sp) : 60;
-        if (!sp && plat_cpu_count() < 6) us = 0;
+        if (!sp && !plat_spin_default()) us = 0;
         spin_ns = us > 0 ? (uint64_t)us * 1000 : 0;
     }
     // Where R sleeps at once (no spin: fewer than 6 logical processors), each publish of 4 KB woke it, a syscall on T
@@ -303,11 +345,12 @@ void rec_wait_submitted(uint64_t seq) {
     SW_ZONE("wait for recorder submit");
     uint64_t t0 = NOW();
     pthread_mutex_lock(&mu);
-    WAIT_DONE(rec_submitted() < seq, 2000000);
+    WAIT_DONE(!rec_leaving() && rec_submitted() < seq, 2000000);
     pthread_mutex_unlock(&mu);
     uint64_t dt = NOW() - t0;
     ADD(a_seq_waits, 1);
     ADD(a_seq_wait_ns, dt);
+    perfcount_add(PC_REC_WAIT_NS, dt);
     slow_wait("a submission", dt);
 }
 
@@ -319,12 +362,36 @@ void rec_drain(void) {
     SW_ZONE("recorder drain");
     uint64_t t0 = NOW();
     pthread_mutex_lock(&mu);
-    WAIT_DONE(atomic_load_explicit(&tail_end.v, memory_order_acquire) < upto, 2000000);
+    WAIT_DONE(!rec_leaving() && atomic_load_explicit(&tail_end.v, memory_order_acquire) < upto, 2000000);
     pthread_mutex_unlock(&mu);
     uint64_t dt = NOW() - t0;
     T.st.drains++;
     T.st.drain_ns += dt;
     slow_wait("a drain", dt);
+}
+
+// (exit) ask the recorder to leave once it has run what is published. Called before the GPU lock is taken, so a
+// packet's own callback is not left waiting for the lock the exiting thread holds (gpu_mutex is recursive, exec.c).
+void rec_stop_request(void) {
+    if (on <= 0 || rec_on_recorder()) return;  // already off, never on, or on the recorder
+    atomic_store_explicit(&rec_stopping, true, memory_order_release);
+    pthread_mutex_lock(&mu);
+    pthread_cond_broadcast(&cv_work);
+    pthread_mutex_unlock(&mu);
+}
+
+// (exit) wait for that, then call inline. Detached, so a bounded wait, not join; only the true exit path calls it (a reboot keeps the recorder).
+void rec_stop(void) {
+    if (on <= 0 || rec_on_recorder()) return;
+    rec_stop_request();  // (vk_close_gate normally asked already)
+    pthread_mutex_lock(&mu);
+    uint64_t t0 = NOW();
+    while (!atomic_load_explicit(&rec_exited, memory_order_acquire)) {
+        if (NOW() - t0 > 2000000000ull) { LOG("[vk] recorder stop timed out\n"); break; }
+        timed_wait(&cv_done, 2000000);
+    }
+    pthread_mutex_unlock(&mu);
+    on = 0;  // LAST: later rec_* call inline, never into an unread ring
 }
 
 // ================================================================== stats
@@ -411,13 +478,19 @@ typedef struct {
     VkSemaphoreSubmitInfo wait[2], sig[2];
     uint32_t ncb, nwait, nsig;
     uint64_t seq;
+    uint64_t frame;  // NVIDIA Reflex's id of the game's frame it belongs to (reflex.c; 0: none, nothing chained)
 } SubmitArgs;
 static void submit_run(const void *p) {
     const SubmitArgs *a = p;
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = a->ncb, .pCommandBufferInfos = a->cbs,
                         .signalSemaphoreInfoCount = a->nsig, .pSignalSemaphoreInfos = a->sig,
                         .waitSemaphoreInfoCount = a->nwait, .pWaitSemaphoreInfos = a->wait};
+#ifdef VK_NV_low_latency2
+    VkLatencySubmissionPresentIdNV lp = {.sType = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV, .presentID = a->frame};
+    if (a->frame) si.pNext = &lp;
+#endif
     SW_ZONE("vkQueueSubmit2");
+    { extern void vk_present_submit_gate(uint64_t seq); vk_present_submit_gate(a->seq); }  // (device.c: frame generation's presents)
     uint64_t t0 = NOW();
     pthread_mutex_lock(&g_vk_queue_lock);
     VkResult r = vkQueueSubmit2(g_vk.queue, 1, &si, VK_NULL_HANDLE);
@@ -434,7 +507,8 @@ static void submit_run(const void *p) {
     if (on > 0) notify_done();
 }
 void rec_QueueSubmit2(const VkSubmitInfo2 *si, uint64_t seq) {
-    SubmitArgs a = {.ncb = si->commandBufferInfoCount, .nwait = si->waitSemaphoreInfoCount, .nsig = si->signalSemaphoreInfoCount, .seq = seq};
+    SubmitArgs a = {.ncb = si->commandBufferInfoCount, .nwait = si->waitSemaphoreInfoCount, .nsig = si->signalSemaphoreInfoCount, .seq = seq,
+                    .frame = vk_reflex_submit_id()};
     if (a.ncb > 2 || a.nwait > 2 || a.nsig > 2 || si->pNext) FATAL("[vk] recorder: a submission it can't carry\n");
     for (uint32_t i = 0; i < a.ncb; i++) a.cbs[i] = si->pCommandBufferInfos[i];
     for (uint32_t i = 0; i < a.nwait; i++) a.wait[i] = si->pWaitSemaphoreInfos[i];
@@ -850,6 +924,10 @@ CMD_ARGS(CmdBeginRendering, VkRenderingInfo ri; VkRenderingAttachmentInfo depth,
 // The rendering info being handed to vkCmdBeginRendering, for a crash inside the driver: Intel's Windows driver for
 // UHD 620 / HD 630 read 0x298 there in 0.4.1, in the first minute of play (#332), and the log didn't say which pass.
 static const VkRenderingInfo *volatile begin_cur;
+// and the passes begun before it, whose targets the driver still had in mind (dummy_depth.h)
+#define BEGIN_PAST 12
+static struct { VkCommandBuffer cb; uint32_t w, h; uint8_t ncolor, depth; } begin_past[BEGIN_PAST];
+static uint32_t begin_n;
 void vk_view_describe(VkImageView v, char *s, size_t n);  // textures.c
 static void begin_note_attachment(const char *what, const VkRenderingAttachmentInfo *at) {
     char d[160];
@@ -870,13 +948,27 @@ static void begin_note(void) {
     }
     if (ri->pDepthAttachment) begin_note_attachment("depth", ri->pDepthAttachment);
     if (ri->pStencilAttachment) begin_note_attachment("stencil", ri->pStencilAttachment);
+    VkCommandBuffer cb = begin_past[begin_n % BEGIN_PAST].cb;  // (its own: begin_rendering wrote it before the call)
+    for (uint32_t i = begin_n < BEGIN_PAST ? 0 : begin_n - BEGIN_PAST + 1; i < begin_n; i++)
+        fprintf(stderr, "  %u before: %ux%u, %u color attachments%s%s\n", begin_n - i, begin_past[i % BEGIN_PAST].w,
+                begin_past[i % BEGIN_PAST].h, begin_past[i % BEGIN_PAST].ncolor, begin_past[i % BEGIN_PAST].depth ? ", depth" : "",
+                begin_past[i % BEGIN_PAST].cb == cb ? "" : " (another command buffer)");
 }
 static void begin_rendering(VkCommandBuffer cb, const VkRenderingInfo *ri) {
     rt_crash_note = begin_note;
     begin_cur = ri;
+    begin_past[begin_n % BEGIN_PAST].cb = cb;
+    begin_past[begin_n % BEGIN_PAST].w = ri->renderArea.extent.width;
+    begin_past[begin_n % BEGIN_PAST].h = ri->renderArea.extent.height;
+    begin_past[begin_n % BEGIN_PAST].ncolor = (uint8_t)ri->colorAttachmentCount;
+    begin_past[begin_n % BEGIN_PAST].depth = ri->pDepthAttachment || ri->pStencilAttachment;
     push_mvec_forget();
+    extern void vk_render_lock(bool on);  // device.c (SAVAGEWIND_VK_RENDER_LOCK, testing #1554)
+    if (g_vk.render_lock) vk_render_lock(true);
     vkCmdBeginRendering(cb, ri);
+    if (g_vk.render_lock) vk_render_lock(false);
     begin_cur = NULL;
+    begin_n++;
 }
 
 static void CmdBeginRendering_run(const void *p) {
@@ -904,6 +996,13 @@ static void CmdBeginRendering_run(const void *p) {
     begin_rendering(a->cb, &ri);
 }
 void rec_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo *ri) {
+    VkRenderingInfo with_depth;
+    VkRenderingAttachmentInfo dummy;
+    if (g_vk.dummy_depth && dummy_depth_pass(ri)) {
+        with_depth = *ri;
+        vk_dummy_depth(cb, &with_depth, &dummy, 1);
+        ri = &with_depth;
+    }
     if (on <= 0) { begin_rendering(cb, ri); return; }
     if (ri->pNext) FATAL("[vk] recorder: a chained rendering info\n");
     if (ri->colorAttachmentCount > 16) FATAL("[vk] recorder: %u colour attachments\n", ri->colorAttachmentCount);

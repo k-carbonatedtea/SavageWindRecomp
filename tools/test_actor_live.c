@@ -5,6 +5,9 @@
 #define RT_ON_RESET(fn) static void fn(void)
 #include "../runtime/actor_live.c"
 
+uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+void rt_log_capped(void) {}
+
 const char *actor_inventory_execute(Cpu *cpu, const ActorInventoryCommand *command, const char *notice,
     ActorNoticeOptions options, int *changed, bool *pending) { assert(0); return "unexpected inventory call"; }
 

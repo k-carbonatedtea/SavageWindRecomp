@@ -10,10 +10,13 @@
 Settings g_settings = {.weapon_wear = 100, .damage_taken = 100, .damage_dealt = 100, .stamina_drain = 100};
 
 uint64_t plat_now_ns(void) { return 0; }  // (assists.c times Link's last damage for the Dynamic HUD)
+uint64_t framepace_game_frame(void) { return 0; }  // (assists.c counts the guard window in the game's frames)
+float framepace_frame_ratio(void) { return 1; }
 
 uint32_t rt_stamina(uint32_t oldv, uint32_t newv);
 int32_t rt_link_life(int32_t oldv, int32_t newv);
 uint32_t rt_life_cost(uint32_t cost, int32_t life, int whose);
+int rt_cook_great_success(void);
 
 static uint32_t f2u(float f) {
     uint32_t u;
@@ -66,6 +69,12 @@ int main(void) {
     check(rt_link_life(20, 12) == 16, "50% damage_taken");
     g_settings.damage_dealt = 200;
     check(rt_life_cost(10, 100, 0) == 20, "200% damage_dealt");
+
+    // Cooking great success: off unless the option is on
+    g_settings.cook_great_success = false;
+    check(rt_cook_great_success() == 0, "cooking great success off");
+    g_settings.cook_great_success = true;
+    check(rt_cook_great_success() == 1, "cooking great success on");
 
     printf("test_assists: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;

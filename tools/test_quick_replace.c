@@ -2,6 +2,8 @@
 #include <assert.h>
 #include <sys/mman.h>
 #include "../runtime/quick_replace.c"
+uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+void rt_log_capped(void) {}
 
 void actor_mgr_world_tick(Cpu *cpu) { (void)cpu; }
 int actor_notice_update_begin(uint64_t toast) { (void)toast; return 0; }
@@ -81,6 +83,8 @@ static void full_info_original(Cpu *c) { (void)c; full_info_calls++; }
 static uint64_t presents = 100, ground_actor;
 static int ground_result = 7;
 uint64_t renderer_present_count(void) { return presents; }
+static float frame_ratio = 0.5f;  // (60 fps)
+float framepace_frame_ratio(void) { return frame_ratio; }
 void *hle_alloc(uint64_t size) {
     assert(size == 0x18 || size == 0x10);
     void *p = (void *)(uintptr_t)(manager + 0x88000 + allocations++ * 0x20);
@@ -88,9 +92,12 @@ void *hle_alloc(uint64_t size) {
 }
 Settings g_settings;
 const char *g_game_version = "1.9.0";
-#define feature_enabled g_settings.quick_replace
+static inline bool get_feature_enabled(void) { return g_settings.quick_replace_chests || g_settings.quick_replace_ground; }
+static inline void set_feature_enabled(bool on) { g_settings.quick_replace_chests = g_settings.quick_replace_ground = on; }
 bool quick_drop_action_enabled(void) { return g_settings.quick_drop; }
 bool quick_drop_action_init(void) { return true; }
+static int hand_waits, hand_category = -1;
+bool quick_drop_action_hand_ready(Cpu *c, int category) { (void)c; hand_category = category; return !hand_waits || !--hand_waits; }
 void quick_drop_action_request(Cpu *c, uint64_t scr, uint64_t mgr, uint64_t item,
                                int tab, int slot, const char *name) {
     (void)c; assert(scr == screen && mgr == manager && item == input + 0x2000);
@@ -326,7 +333,7 @@ static void test_toast_scope(void) {
 }
 
 static void test_boot_disabled_live_enable(void) {
-    assert(!feature_enabled && !g_settings.quick_drop);
+    assert(!get_feature_enabled() && !g_settings.quick_drop);
     unsigned saved_ticks = ticks, saved_actions = action_ticks, saved_popups = native_popups, saved_fills = fills;
     uint64_t source = input + 0x1600, status = input + 0x1700, actor = input + 0x1a00;
     ST8(source, 1); ST64(source + 8, actor); ST8(actor + 0x64, 1);
@@ -338,14 +345,21 @@ static void test_boot_disabled_live_enable(void) {
     replace_popup(&popup);
     assert(!memcmp(&popup, &original, sizeof popup) && native_popups == saved_popups + 1);
     assert(replace_category == -1 && !replace_handle);
-    feature_enabled = true;
+    g_settings.quick_replace_chests = true;
+    popup = original; replace_popup(&popup);
+    assert(replace_category == -1 && !replace_handle);  // Chest-only ignores ground pickups.
+    g_settings.quick_replace_chests = false; g_settings.quick_replace_ground = true;
+    popup = original; replace_popup(&popup);
+    assert(replace_category == 2 && replace_handle && LD64(replace_handle + 8) == actor);
+    quick_replace_reset();
+    set_feature_enabled(true);
     popup = original; replace_popup(&popup);
     assert(replace_category == 2 && replace_handle && LD64(replace_handle + 8) == actor);
     Cpu fill = {.sp = input + 0x1000}; fill.x[0] = screen; fill.x[30] = g_site.replace_fill_call + 4;
     replace_fill(&fill);
     assert(replace_screen == screen && LD32(screen + 0x3738) == 2);
     assert(!g_settings.quick_drop); // Replacement is independent of ordinary Y.
-    quick_replace_reset(); feature_enabled = false;
+    quick_replace_reset(); set_feature_enabled(false);
     ticks = saved_ticks; action_ticks = saved_actions; native_popups = saved_popups; fills = saved_fills;
 }
 
@@ -429,6 +443,31 @@ static void test_sequential_chests(uint64_t actor, uint64_t ai) {
         assert(!replace_resume_chest && !replace_chest && !replace_chest_wait);
         assert(receive_calls == received && drops == requested);
     }
+}
+
+// The card takes 1.3 s to open whatever the frame rate: the wait for it, and for the selector after it, must not be over
+// before that at 165 and 240 fps (#425), and still ends for one that never opens.
+static void test_wait_rates(uint64_t ai) {
+    static const int rates[] = {30, 60, 120, 165, 240};
+    for (unsigned i = 0; i < sizeof rates / sizeof *rates; i++) for (int opens = 0; opens < 2; opens++) {
+        const int fps = rates[i], end = fps > 60 ? 4 * fps : 240;
+        quick_replace_reset(); buttons = 0; chest_capacity = false; ST8(ai + 0xb0, 1);
+        frame_ratio = 30.0f / fps;
+        Cpu chest = {.sp = input + 0x1000}; chest.x[0] = ai;
+        replace_chest_update(&chest);
+        ST8(manager + 0x650fe, 1);
+        for (int n = 0; n < (opens ? fps * 13 / 10 : end - 2); n++) {
+            tick_with(0, 0);
+            assert(replace_chest_wait && replace_category == -1);
+        }
+        if (opens) ST8(manager + 0x650fe, 2);
+        for (int n = 0; n < (opens ? 1 : 10); n++) tick_with(0, 0);
+        assert(!replace_chest_wait && replace_category == (opens ? 2 : -1) && replace_resume_chest == (opens ? 0 : ai));
+        for (int n = 0; opens && n < fps * 13 / 10; n++) tick_with(0, 0);
+        assert(!opens || (replace_category == 2 && !replace_screen));
+    }
+    frame_ratio = 0.5f; ST8(manager + 0x650fe, 2);
+    quick_replace_reset();
 }
 
 static void test_ground_retry_handoff(void) {
@@ -575,8 +614,8 @@ static void initial_card_original(Cpu *c) {
 }
 
 static void test_replacement_card_style(void) {
-    bool saved_feature = feature_enabled;
-    quick_replace_reset(); feature_enabled = true;
+    bool saved_chests = g_settings.quick_replace_chests, saved_ground = g_settings.quick_replace_ground;
+    quick_replace_reset(); set_feature_enabled(true);
     uint64_t root = manager + 0x84000, next = root + 0x100;
     visual_pane(root, "RootPane");
     uint64_t hidden[12], kept[12], colors[2], modifiers[2]; unsigned n = 0, k = 0;
@@ -635,8 +674,8 @@ static void test_replacement_card_style(void) {
         for (unsigned i = 0; i < 2; i++) assert(visual_get_x(modifiers[i]) == 145 + i);
         for (unsigned i = 0; i < n; i++) assert(LD8(hidden[i] + 0x58) == 0x91);
     }
-    feature_enabled = false; assert(!replace_card_style_begin(root).count);
-    feature_enabled = true; replace_card_open = false;
+    set_feature_enabled(false); assert(!replace_card_style_begin(root).count);
+    set_feature_enabled(true); replace_card_open = false;
     assert(!replace_card_style_begin(root).count);
     replace_card_open = true; replace_closing = true;
     assert(!replace_card_style_begin(root).count);
@@ -677,11 +716,11 @@ static void test_replacement_card_style(void) {
     for (unsigned i = 0; i < 2; i++) assert(visual_get_x(colors[i]) == 7 * i);
     initial_styled = false;
     draw.x[0] = card + 0x100; installed_card_draw(&draw); // Unrelated native card.
-    draw.x[0] = card; feature_enabled = false;
+    draw.x[0] = card; set_feature_enabled(false);
     Cpu disabled_expected = draw; item_card_thunk_original(&disabled_expected);
     installed_card_draw(&draw);
     assert(!memcmp(&draw, &disabled_expected, sizeof draw));
-    feature_enabled = true; replace_chest_wait = false; replace_ui_draw(&draw); // Discovery.
+    set_feature_enabled(true); replace_chest_wait = false; replace_ui_draw(&draw); // Discovery.
     replace_chest_wait = true; replace_card_open = false; replace_ui_draw(&draw);
     replace_card_open = true; replace_chest = 0; replace_ui_draw(&draw);
     assert(initial_draws == old_draws + 6 && toast_calcs == saved_calcs);
@@ -697,13 +736,15 @@ static void test_replacement_card_style(void) {
     replace_ui_draw_original = saved_draw; toast_calcs = saved_calcs;
     ST64(manager + 0x54018, saved_root); ST64(manager + 0x530f8, saved_context);
     ST64(card + 0x30, saved_layout); ST64(card + 0x68, saved_info);
-    quick_replace_reset(); feature_enabled = saved_feature;
+    quick_replace_reset();
+    g_settings.quick_replace_chests = saved_chests; g_settings.quick_replace_ground = saved_ground;
 }
 
 static void test_selector_blur_scope(void) {
     GuestFn saved_draw = replace_ui_draw_original;
     unsigned saved_calls = pane_calls, saved_calcs = toast_calcs;
-    bool saved_feature = feature_enabled; feature_enabled = true;
+    bool saved_chests = g_settings.quick_replace_chests, saved_ground = g_settings.quick_replace_ground;
+    set_feature_enabled(true);
     uint64_t saved_layout = LD64(screen + 0x30), saved_info = LD64(screen + 0x68);
     uint64_t saved_root = LD64(manager + 0x54018);
     quick_replace_reset();
@@ -748,7 +789,7 @@ static void test_selector_blur_scope(void) {
     assert(replace_selector_blur_pane == manager + 0x82400);
     replace_selector_blur_pane = 0;
     blur_expected = 0; tint_expected = false;
-    feature_enabled = false; test_selector_draw(&c); feature_enabled = true;
+    set_feature_enabled(false); test_selector_draw(&c); set_feature_enabled(true);
     c.x[0] = screen + 0x100; test_selector_draw(&c);
     c.x[0] = screen; replace_card_open = false; test_selector_draw(&c);
     replace_card_open = true; replace_closing = true; test_selector_draw(&c);
@@ -759,7 +800,7 @@ static void test_selector_blur_scope(void) {
     ST64(screen + 0x30, saved_layout); ST64(screen + 0x68, saved_info);
     ST64(manager + 0x54018, saved_root);
     replace_ui_draw_original = saved_draw; pane_calls = saved_calls; toast_calcs = saved_calcs;
-    feature_enabled = saved_feature;
+    g_settings.quick_replace_chests = saved_chests; g_settings.quick_replace_ground = saved_ground;
 }
 
 int main(int argc, char **argv) {
@@ -776,7 +817,7 @@ int main(int argc, char **argv) {
     assert(clock_globals == (void *)(uintptr_t)0x7001e37000ull);
     ST64(0x7001d66260ull, manager);
     ST8(manager + 0x1064, 1); // Live native chest owner.
-    feature_enabled = false;
+    set_feature_enabled(false);
     g_site.actor_index_assign = 0x7001517e60ull;
     g_site.actor_index_release = 0x7001517f8cull;
     g_site.actor_index_resolve = 0x7001517abcull;
@@ -830,7 +871,7 @@ int main(int argc, char **argv) {
     ST64(manager + 0x649f0, input);
     tick_with(0x42, 0x24);
     assert(replace_category == -1 && !replace_screen);
-    feature_enabled = true;
+    set_feature_enabled(true);
     inspect_input = true;
     const uint32_t held = 0xf0025, edge = 0x40;
     for (int category = 0; category < 3; category++) {
@@ -904,6 +945,17 @@ int main(int argc, char **argv) {
     quick_replace_reset();
     assert(replace_category == -1 && !replace_screen && !replace_buttons);
     assert(!replace_frames && !replace_closing);
+    // #1638: from the ground, no direction is held (the world runs) until Link holds what he was just given
+    buttons = 0; inspect_input = true; replace_start(1); hand_waits = 3;
+    for (int i = 0; i < 2; i++) { expected_held = 0x1234; expected_edge = 0x55; tick_with(0x1234, 0x55); }
+    assert(hand_category == 1 && replace_frames < 0);
+    expected_held = 0x1234 | 1u << 18; expected_edge = 0x55 | 1u << 18; tick_with(0x1234, 0x55);
+    assert(replace_frames == 1);
+    quick_replace_reset(); replace_start(1); hand_waits = 1000;  // (never: it opens anyway, after a while)
+    expected_held = 0x1234; expected_edge = 0x55;
+    for (int i = 0; i < 119; i++) tick_with(0x1234, 0x55);
+    expected_held |= 1u << 18; expected_edge |= 1u << 18; tick_with(0x1234, 0x55);
+    hand_waits = 0; quick_replace_reset(); inspect_input = false;
     uint64_t string = input + 0x200, name = input + 0x300;
     ST64(string + 8, name);
     strcpy((char *)(uintptr_t)name, "Weapon_Sword_001");
@@ -1065,12 +1117,38 @@ int main(int argc, char **argv) {
         strcpy((char *)(uintptr_t)(input + 0x2100), "Weapon_Bow_002");
         assert(quick_replace_menu(&menu_cpu) && replace_closing && replace_confirmed && drops == 1);
         assert(!mouse_open); clicks = 0;
+        assert(quick_replace_buttons(0x41) == 0x40);  // (A does nothing while the selector closes)
         tick_with(0, 0);
-        assert(replace_retry_until == presents + 3 && LD64(replace_handle + 8) == actor);
+        // A is held for 3 frames; the weapon stays the target for 5 more, until the game picks it up (#1638).
+        assert(replace_press_until == presents + 3 && replace_retry_until == presents + 8 && LD64(replace_handle + 8) == actor);
         assert(quick_replace_buttons(0x40) == 0x41);
+        // The old weapon is the first in the game's list: its search answers the chosen one, asked for any action or for
+        // its own, and nothing without it there. Once the time is over the game answers.
+        {
+            uint64_t list = input + 0x1080, entries = input + 0x10a0, infos = input + 0x1100, data = manager + 0x6000;
+            ST64(manager + 0x7b0, list); ST32(manager + 0x7a8, 2);
+            for (int i = 0; i < 2; i++) {
+                ST64(list + i * 8, entries + i * 16);
+                ST64(entries + i * 16, i ? actor : actor + 0x10); ST64(entries + i * 16 + 8, infos + i * 0x100);
+                ST64(infos + i * 0x100 + 0xa0, data + i * 0x1000); ST32(data + i * 0x1000 + 0x2b4, 0x1800010 + i);
+            }
+            struct { uint64_t only, kind, want; } asked[] = {{0, 0x1800000, entries + 16}, {1, 0x1800011, entries + 16}, {1, 0x1800010, 0}};
+            for (int i = 0; i < 3; i++) {
+                Cpu find = {.sp = input + 0x1000}; find.x[0] = manager; find.x[1] = asked[i].only; find.x[2] = asked[i].kind;
+                assert(rt_quick_replace_target(&find) && find.x[0] == asked[i].want);
+            }
+            Cpu find = {.sp = input + 0x1000}; find.x[0] = manager;
+            ST32(manager + 0x7a8, 1);
+            assert(rt_quick_replace_target(&find) && !find.x[0]);
+            find.x[0] = manager; presents += 8;
+            assert(!rt_quick_replace_target(&find) && find.x[0] == manager);
+            presents -= 8; ST32(manager + 0x7a8, 0);
+        }
         presents += 3;
         assert(quick_replace_buttons(0x40) == 0x40);
-        unsigned old_releases = releases; tick_with(0, 0);
+        tick_with(0, 0);
+        assert(replace_retry_until == presents + 5 && LD64(replace_handle + 8) == actor);
+        unsigned old_releases = releases; presents += 5; tick_with(0, 0);
         assert(!replace_retry_until && !LD64(replace_handle + 8) && releases == old_releases + 1);
         // Capture another handle to verify cancel release below.
         buttons = 0; replace_popup(&popup); replace_fill(&menu_cpu);
@@ -1304,9 +1382,9 @@ int main(int argc, char **argv) {
     replace_pane_draw(&action_draw); assert(pane_calls == pane_before);
     action_draw.x[0] = manager + 0x71300;
     replace_pane_draw(&action_draw); assert(pane_calls == pane_before + 1);
-    action_draw.x[0] = manager + 0x71200; feature_enabled = false;
+    action_draw.x[0] = manager + 0x71200; set_feature_enabled(false);
     replace_pane_draw(&action_draw); assert(pane_calls == pane_before + 2);
-    feature_enabled = true; replace_category = -1;
+    set_feature_enabled(true); replace_category = -1;
     replace_pane_draw(&action_draw); assert(pane_calls == pane_before + 3);
     replace_category = 2;
     // Cancel suppresses just the expected receive event, retaining native AI cleanup.
@@ -1367,7 +1445,7 @@ int main(int argc, char **argv) {
             chest_emits_receive = false;
             assert(receive_calls == old_receives + 1 && !replace_resume_chest && !LD64(retained + 8));
         } else {
-            assert(replace_retry_until == presents + 3 && quick_replace_buttons(0) == 1);
+            assert(replace_press_until == presents + 3 && replace_retry_until == presents + 8 && quick_replace_buttons(0) == 1);
             uint64_t retry_block = LD64(replace_ground_index);
             ST32(retry_block + 0x40, LD32(retry_block + 0x40) + 1);
             uint64_t retry_actor_page = actor & ~0xfffull;
@@ -1375,7 +1453,7 @@ int main(int argc, char **argv) {
             assert(quick_replace_buttons(0) == 0); // No stale A before the next guest poll.
             assert(!mprotect((void *)(uintptr_t)retry_actor_page, 0x1000, PROT_READ | PROT_WRITE));
             ST32(retry_block + 0x40, LD32(retry_block + 0x40) - 1);
-            presents += 3; tick_with(0, 0);
+            presents += 8; tick_with(0, 0);
             assert(!replace_retry_until && !LD64(retained + 8));
         }
     }
@@ -1471,6 +1549,7 @@ int main(int argc, char **argv) {
     chest_emits_receive = true; replace_chest_update(&chest_cpu); chest_emits_receive = false;
     assert(receive_calls == old_receives && !LD64(retained + 8));
     test_sequential_chests(actor, ai);
+    test_wait_rates(ai);
     // Native acquisition may return a non-retaining thread-local reference;
     // the separate retained generation link establishes cross-frame ownership.
     quick_replace_reset(); ST8(ai + 0xb0, 1); chest_capacity = false;

@@ -22,12 +22,17 @@ bool framepace_title_ui(void);
 bool framepace_dlc_ui(void);
 // The loading screen is up (a 16:9 layout: its tip, the logo)
 bool framepace_loading_ui(void);
+bool framepace_loading_black(void);  // (and the world is hidden by it: not in its fades)
+bool framepace_save_load_ui(void);    // the native Load dialog on the title screen or over the pause menu
 // The pause menu's pages or the map are up (16:9 layouts that cover the whole picture)
 bool framepace_menu_ui(void);
+// The native quick menus are up over gameplay.
+bool framepace_quick_ui(void);
 // A shop's panes, where they are: up to max (x, y) pairs in layout units; how many
 int framepace_shop_panes(float *xy, int max);
 // The map is active, rather than the inventory (both use pause state 2).
 bool framepace_map_ui(void);
+bool framepace_slate_ui(void);  // any of the Sheikah Slate's pages, the map too
 // The game is paused (the pause menu, the map) or the start screen's menu is up
 bool framepace_paused(void);
 // present_pace: a frame was presented at t (plat_now_ns), on its pace's grid or not.
@@ -40,6 +45,8 @@ void rt_vfr_update(uint64_t vfr);
 // The game's frames so far (rt_vfr_update calls, game thread): what the matrices of one frame share (the jitter)
 uint64_t framepace_game_frame(void);
 float framepace_game_delta(void);  // current native core-0 step in seconds, including slow motion
+// The game's last step in 30 fps frames (its VFR ratio: 1 at 30 fps, 0.5 at 60, 0.25 at 120)
+float framepace_frame_ratio(void);
 uint64_t framepace_shown_frame(void);  // (the game's frames that were presented: one per present, paused too)
 
 // SAVAGEWIND_SCRIPT_CLOCK=1: the frame number test scripts use, in 30ths of a second (once per presented frame);

@@ -1,5 +1,8 @@
 // Vulkan textures: NVN formats, images, change-detected uploads from guest memory, views and samplers
 // (counterpart of the texture half of metal.m and the view helpers of renderer.m).
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <SDL3/SDL_timer.h>
 #include <float.h>
 #include <stdarg.h>
@@ -8,7 +11,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../../benchopt.h"
 #include "vk.h"
+#include "fsr_api.h"
 #include "vram.h"
 #include "../../prof.h"
 #include "record.h"
@@ -22,6 +27,12 @@
 #include "../../platform.h"
 #include "../text_redraw.h"
 #include "../text_upscale.h"
+
+#ifdef __linux__
+#define TT_HERE 1  // (opt tex_track acts on this platform: textrack.c; elsewhere its check always says TT_SAMPLE)
+#else
+#define TT_HERE 0
+#endif
 
 // ================================================================== formats
 typedef struct { VkFormat vf; uint8_t expand_rgb, alpha_one; } VkFmt;
@@ -195,7 +206,8 @@ static bool format_is_float(VkFormat f) {  // (uncompressed: these can hold NaN 
 //   RS_MAP    AppMap's terrain capture (2250x1080: its 1500x720 layout at 1.5x, exec.c map_capture_patch): RS_OUT's
 //             vertical scale on both axes. At its guest size it held one map texel per 1080p pixel, so at 4K the map
 //             was the 1080p picture stretched 2x. Also the HUD minimap's capture (288x288: its 192x192 pane at 1.5x,
-//             drawn from the map tiles and put through the round mask onto the HUD), for the same reason
+//             drawn from the map tiles and put through the round mask onto the HUD), for the same reason. With Sharper
+//             text, also the layouts' own RGBA8 captures of a pane (tex_scale_group, #1316)
 static float g_rs[4][2] = {{1, 1}, {1, 1}, {1, 1}, {1, 1}};
 static uint32_t g_shadow_size;
 void renderer_get_scale(float *sx, float *sy) { *sx = g_rs[RS_OUT][0]; *sy = g_rs[RS_OUT][1]; }
@@ -258,6 +270,15 @@ static uint8_t tex_scale_group(const NvnTexture *t) {
     if (t->target == 1 && t->width == 2250 && t->height == 1080) return RS_MAP;  // (and its depth target, if any)
     if (t->target == 1 && t->width == 288 && t->height == 288 && t->format == 0x3d) return RS_MAP;  // (the minimap's)
     float a = (float)t->width / (float)t->height;
+    // Gameplay > Sharper text: the layouts' captures (ui2d panes drawn into a target of their own and then onto the
+    // screen: about 40, from 23x15 to 940x180; the map screen draws text into several), RGBA8 render targets of the
+    // pane's size at 1080p. At their guest size their text was drawn at 1080p and stretched, soft next to the text
+    // drawn straight onto the screen at the window's resolution (#1316).
+    // Not the square ones: those hold no text but the stamina wheel's pieces (48x48 and 24x24), cut into halves that
+    // meet between two texels of the pane's own size only; larger, a light line ran down the wheel (#1695, #1552).
+    if (g_settings.sharper_text && t->target == 1 && t->format == 0x25 && t->flags == 8 && t->depth <= 1 &&
+        t->layout.levels == 1 && t->width != t->height && (a < 1.74f || a > 1.81f))
+        return RS_MAP;
     if (a < 1.74f || a > 1.81f) return RS_NONE;
     if (t->flags & 1) return RS_OUT;  // NVN_TEXTURE_FLAGS_DISPLAY: the images the game presents
     for (int k = 0; k < 4; k++)       // the final image's 1920x1080 and its halves (rounded either way)
@@ -372,9 +393,10 @@ void vk_collect_dead(void) {
     for (int i = 0; i < ndead; i++) {
         if (dead[i].seq > done) { dead[k++] = dead[i]; continue; }
         if (dead[i].view) vkDestroyImageView(g_vk.dev, dead[i].view, NULL);
-        else vmaDestroyImage(g_vk.vma, dead[i].img, dead[i].mem);
+        else fsr_api_image_gone(dead[i].img), vmaDestroyImage(g_vk.vma, dead[i].img, dead[i].mem);  // (#1798: before its handle can be another's)
     }
     ndead = k;
+    vk_gmem_sparse_collect();
 }
 
 static uint64_t storage_size(const NvnTexture *t);
@@ -419,13 +441,27 @@ static VkFormat srgb_twin(VkFormat f) {
     }
 }
 
+bool vk_tex_rt_scope;
+uint64_t vk_r8dcc_made;  // (opt r8_dcc) images made with its list since the start (exec.c renderer_stats)
+
 VkFormat vk_view_format(TexBackend *b, VkFormat want) {
     if (!b) return want;
     if (b->hdr_upgraded) return b->format;  // (RGBA16F: no 10-bit view of it is format-compatible)
+    // (opt r8_dcc) asked for a view in a format other than its own and its twin: never an r8_dcc list (made again)
+    if (want != b->format && !b->no_r8dcc && want != srgb_twin(b->format)) b->no_r8dcc = true;
     if (!b->nview_fmt || want == b->format) return want;
     for (int i = 0; i < b->nview_fmt; i++) if (b->view_fmt[i] == want) return want;
-    static int nlog;
-    if (nlog++ < 10) LOG("[vk] view format %d of an image of format %d not in its list: its own instead\n", want, b->format);
+    extern uint64_t prof_view_unlisted;
+    prof_view_unlisted++;
+    static int nr8;
+    if (b->r8dcc && nr8++ < 20)
+        LOG("[vk] r8_dcc: view format %d of a %ux%u image of format %d asked for, not in the list r8_dcc gave it: its own "
+            "instead (an unlisted view); made again, it gets no list\n", want, b->width, b->height, b->format);
+    static int nlog;  // (once an image: the view reads its bits as another format, a wrong picture)
+    if (!b->unlisted_noted && nlog++ < 20)
+        LOG("[vk] view format %d of a %ux%u image of format %d not in its list: its own instead\n", want, b->width,
+            b->height, b->format);
+    b->unlisted_noted = true;
     return b->format;
 }
 
@@ -555,6 +591,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     b->text_scale = 0;
     b->text_info = NULL;
     b->text_wait = 0;
+    b->enl_key = 0;
     uint64_t sheet_bytes = (uint64_t)t->width * t->height / (t->format == 0x49 ? 2 : 1);
     if (g_settings.sharper_text && !b->gpu_bc4 && (t->format == 0x49 || t->format == 0x01) && t->pool &&
         t->layout.levels == 1 && t->addr >= t->pool->storage && t->addr + sheet_bytes <= t->pool->storage + t->pool->size &&
@@ -671,16 +708,47 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     // without it every render target went uncompressed and every clear wrote the whole image. Views in any other
     // format fall back to the image's own (vk_view_format, logged). Only render targets (DCC is for them; BOTW reads
     // the blocks of a BC4 texture through an RGBA16 view, which a list would refuse), and not one in a feedback loop
-    // (vk_texture_drop_format_list).
+    // (vk_texture_drop_format_list). =2: only targets with NVN_TEXTURE_FLAGS_COMPRESSIBLE (0x8); the rest stay mutable.
     VkImageFormatListCreateInfo fl = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
     b->nview_fmt = 0;
-    if ((usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && g_vk.lean_usage && !b->feedback_seen) {
+    bool listed = g_vk.lean_usage == 1 || (g_vk.lean_usage == 2 && (t->flags & 8));
+    if ((usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && listed && !b->feedback_seen) {
         VkFormat twin = srgb_twin(vf);
         b->view_fmt[0] = vf;
         b->view_fmt[1] = twin;
         b->nview_fmt = twin != VK_FORMAT_UNDEFINED ? 2 : 1;
         if (b->nview_fmt == 1) flags &= ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
         else fl.viewFormatCount = 2, fl.pViewFormats = b->view_fmt;
+    }
+    // (opt r8_dcc) The same list for a colour target the game gives no flags at all (lean_usage 2 leaves those mutable
+    // with no list, which RADV gives no DCC before RDNA3: radv_are_formats_dcc_compatible), where nothing says it is
+    // ever viewed in another format: made to be drawn into (in begin_pass, or made again once the GPU drew it), never
+    // uploaded from guest memory, no view in another format asked for so far, a plain 2D image of one layer and sample
+    // larger than 512x512 (RADV's DCC threshold), no block, linear, decoded, enlarged or HDR image. BOTW's 2400x1140 R8
+    // (cleared every frame, 0.17 ms on the Steam Deck: no DCC, so no fast clear). With DCC, RADV fast-clears it in the
+    // GENERAL layout (comp-to-single on RDNA2: radv_layout_can_fast_clear). It acts where an image is made, so a flip
+    // reaches images made after it (a start with SAVAGEWIND_OPT_ON=r8_dcc reaches all). A view in another format asked
+    // for later gets the image's own (vk_view_format: logged, an unlisted view in the stats), and the image no list
+    // when it is made again. r8_dcc 2: R8_UNORM targets only.
+    b->r8dcc = false;
+    if (!b->nview_fmt && OPT_VAL(R8_DCC) && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && t->flags == 0 &&
+        (vk_tex_rt_scope || b->gpu_owned) && !b->uploaded && !b->no_r8dcc && !b->feedback_seen && !b->presented &&
+        type == VK_IMAGE_TYPE_2D && layers == 1 && depth == 1 && samples == 1 &&
+        (OPT_VAL(R8_DCC) != 2 || vf == VK_FORMAT_R8_UNORM) &&
+        (uint64_t)tw * th > 512 * 512 && !hdr_up && !b->bc4_cpu && !b->gpu_bc4 && !b->text_scale && !b->heart_half &&
+        !b->astc_bw && !is_bc_or_astc(vf)) {
+        VkFormat twin = srgb_twin(vf);
+        b->view_fmt[0] = vf;
+        b->view_fmt[1] = twin;
+        b->nview_fmt = twin != VK_FORMAT_UNDEFINED ? 2 : 1;
+        if (b->nview_fmt == 1) flags &= ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        else fl.viewFormatCount = 2, fl.pViewFormats = b->view_fmt;
+        b->r8dcc = true;
+        static int nlog;
+        if (nlog++ < 40)
+            LOG("[vk] r8_dcc: colour target #%llu %ux%u (image %ux%u, nvn fmt %#x, flags 0) made with %u listed view "
+                "format(s) (format %d)\n", (unsigned long long)t->debug_id, t->width, t->height, tw, th, t->format,
+                b->nview_fmt, (int)vf);
     }
     VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = fl.viewFormatCount ? &fl : NULL,
                             .flags = flags, .imageType = type, .format = vf,
@@ -697,6 +765,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         log_memory_budget("at image allocation failure");
         LOG("[vk] image allocation ran out of memory (%ux%ux%u, %u layers, %u levels); draining GPU work and retrying\n",
             tw, th, depth, layers, levels);
+        (void)vk_gmem_sparse_trim(UINT64_MAX);
         renderer_flush();
         vk_collect_dead();
         evict_idle_images();
@@ -711,6 +780,17 @@ static void create_image(NvnTexture *t, TexBackend *b) {
 #endif
         r = vmaCreateImage(g_vk.vma, &ci, &retry_ai, &b->image, &b->mem, NULL);
     }
+    // (still out of memory: any memory the image may live in, system memory included. An AMD APU with 256 MB set aside
+    // for video in its BIOS has 512 MB of device-local memory in all: a 1024x1024x83 texture array ended the game ~50 s
+    // in, "the GPU ran out of memory", #1592.)
+    if (image_out_of_memory(r)) {
+        VmaAllocationCreateInfo host_ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST};
+        r = vmaCreateImage(g_vk.vma, &ci, &host_ai, &b->image, &b->mem, NULL);
+        static int nlog;
+        if (nlog++ < 8)
+            LOG("[vk] video memory full: %ux%ux%u image (%u layers) put in system memory: %s\n", tw, th, depth, layers,
+                r == VK_SUCCESS ? "done" : "failed too");
+    }
     if ((sparse ? image_format_fallback_error(r) : r != VK_SUCCESS) && b->feedback_ok) {
         b->feedback_ok = false;
         ci.usage &= ~VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
@@ -722,6 +802,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         ci.pNext = NULL;  // (the fallback image is mutable as before, no format list)
         ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
         b->nview_fmt = 0;
+        b->r8dcc = false;
         ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         ci.flags &= ~VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
@@ -736,9 +817,11 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         VK_CHECK(r);
     }
     b->cube_ok = (ci.flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0;
+    if (b->r8dcc) vk_r8dcc_made++;
     b->not_attachable = !(ci.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
     static uint64_t serials;
     b->serial = __atomic_add_fetch(&serials, 1, __ATOMIC_RELAXED);
+    vk_tex_wrote(b);  // (made again: whatever it held is gone, and the clears below write it)
     b->format = vf;
     texmem_note(t, b, depthfmt);
     b->hdr_upgraded = hdr_up;
@@ -830,7 +913,14 @@ static void log_memory_budget(const char *when) {
     VmaBudget budgets[VK_MAX_MEMORY_HEAPS] = {0};
     vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mp);
     vmaGetHeapBudgets(g_vk.vma, budgets);
-    LOG("[vk] memory budget %s (VK_EXT_memory_budget %s)\n", when, g_vk.memory_budget ? "enabled" : "unavailable; VMA estimates");
+    LOG("[vk] memory budget %s (VK_EXT_memory_budget %s)\n", when, vram_budget_ext() ? "enabled" : "unavailable; VMA estimates");
+#ifdef _WIN32
+    MEMORYSTATUSEX ms = {.dwLength = sizeof ms};  // (the GPU of an 8 GB laptop takes its memory from the same RAM, #1644)
+    if (GlobalMemoryStatusEx(&ms))
+        LOG("[vk]   the PC: %llu MB of RAM free of %llu, %llu MB more it can promise (RAM and page file)\n",
+            (unsigned long long)(ms.ullAvailPhys >> 20), (unsigned long long)(ms.ullTotalPhys >> 20),
+            (unsigned long long)(ms.ullAvailPageFile >> 20));
+#endif
     for (uint32_t i = 0; i < mp.memoryHeapCount; i++) {
         LOG("[vk]   heap %u flags %#x (device-local flag %s): size %llu MB, budget %llu MB, usage %llu MB; "
             "VMA blocks %llu MB, allocations %llu MB\n",
@@ -851,6 +941,8 @@ static void destroy_image(TexBackend *b) {
     b->block = NULL;
     views_forget(b);
     texmem_forget(b);
+    tex_track_drop(b);  // (opt tex_track: its pages read-write; uploaded anew, it is protected anew)
+    vk_tex_wrote(b);  // (its contents go: evicted, rescaled)
     if (b->image) vk_hdr_image_gone(b->image);  // (a present record may still name it)
     if (b->image || b->mem) defer((Dead){.img = b->image, .mem = b->mem});  // (never the same allocation twice)
     b->image = VK_NULL_HANDLE;
@@ -917,6 +1009,17 @@ static uint64_t g_kept_bytes;
 
 static void tww_release(TexWW *w);
 
+// Host pixels waiting for the render thread (renderer_upload_rgba). Every free of that pointer takes this lock and
+// clears it first: the render thread and a thread dropping the image can otherwise free the same block.
+static pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;
+static void pending_drop(TexBackend *b) {
+    pthread_mutex_lock(&pending_lock);
+    void *px = b->pending_rgba;
+    b->pending_rgba = NULL;
+    pthread_mutex_unlock(&pending_lock);
+    free(px);
+}
+
 static void free_backend(TexBackend *b) {
     if (b->kept) g_kept_bytes -= b->kept_bytes;
     tww_release(&b->ww);
@@ -924,7 +1027,7 @@ static void free_backend(TexBackend *b) {
     idle_remove(b);
     images_remove(b);
     destroy_image(b);
-    free(b->pending_rgba);
+    pending_drop(b);
     free(b);
 }
 
@@ -1037,6 +1140,7 @@ static void release_backend(NvnTexture *t) {  // (gpu lock held)
     holders_remove(t);
     t->backend = NULL;
     if (--b->refs > 0) return;
+    tex_track_drop(b);  // (opt tex_track: the game may use that memory for anything now, a file read too)
     if (!b->key_addr || !b->image) { free_backend(b); return; }
     b->guest_size = storage_size(t);
     b->idle_frame = renderer_present_count();
@@ -1097,6 +1201,9 @@ static void vram_trim(void) {  // (gpu lock held; once a frame from tex_backend)
     vram_device_local(&usage, NULL, NULL);
     uint64_t target = (uint64_t)(budget * VT_TARGET), held = usage > allocated ? usage : allocated;
     if (!budget || held <= target) return;
+    // (sparse heap) what the GPU no longer uses of the game's heap first: it counts in usage, and nothing is uploaded again
+    held -= vk_gmem_sparse_trim(held - target < VT_MAX_BYTES ? held - target : VT_MAX_BYTES);
+    if (held <= target) return;
     static TexBackend **cand;
     static int cap;
     int n = 0;
@@ -1202,6 +1309,8 @@ static TexBackend *tex_backend(NvnTexture *t) {
 
 void backend_texture_destroyed(NvnTexture *t) {
     gpu_lock();
+    extern void vk_display_forget(const NvnTexture *t);  // (exec.c: the last display image drawn into)
+    vk_display_forget(t);
     release_backend(t);
     gpu_unlock();
 }
@@ -1213,10 +1322,12 @@ void vk_textures_reset(void) {
     while (g_nimages > 0) free_backend(g_images[g_nimages - 1]);
     g_nzombies = 0;
     vk_collect_dead();
+    tex_track_reset();  // (opt tex_track: no page read-only, before the heap is mapped anew)
     LOG("[vk] reboot: %d images released\n", n);
 }
 
 // ================================================================== uploads (same change detection as metal.m)
+#define FULL_HASH_BUDGET (4u << 20)  // bytes of the 120-frame whole hashes a frame
 static uint64_t full_hash_budget, full_hash_budget_frame;
 
 // Four independent lanes (one serial multiply chain ran at ~1.5 bytes/cycle; dynamic textures are hashed every
@@ -1242,6 +1353,25 @@ static uint64_t hash_full(const uint8_t *p, uint64_t n) {
 static uint64_t fnv_sample(const uint8_t *p, uint64_t n) {
     uint64_t h = 1469598103934665603ull;
     uint64_t words = n / 8, step = words > 2048 ? words / 2048 : 1;
+    if (OPT_ON(TEX_SAMPLE_LANES)) {
+        // The same words, in four lanes: one chain's 2048 dependent multiplies were most of the cost (~10k cycles a
+        // texture, ~50 textures a frame), with the samples' cache misses waiting behind them. Values are only
+        // compared with earlier ones of this run. (A switch of the OPT mid-run: each texture uploads once more.)
+        uint64_t h0 = h ^ n, h1 = 0xC2B2AE3D27D4EB4Full, h2 = 0x165667B19E3779F9ull, h3 = 0x27D4EB2F165667C5ull, i = 0;
+        for (; i + 3 * step < words; i += 4 * step) {
+            uint64_t w0, w1, w2, w3;
+            memcpy(&w0, p + i * 8, 8); memcpy(&w1, p + (i + step) * 8, 8);
+            memcpy(&w2, p + (i + 2 * step) * 8, 8); memcpy(&w3, p + (i + 3 * step) * 8, 8);
+            h0 = (h0 ^ w0) * 1099511628211ull; h0 ^= h0 >> 29;
+            h1 = (h1 ^ w1) * 1099511628211ull; h1 ^= h1 >> 29;
+            h2 = (h2 ^ w2) * 1099511628211ull; h2 ^= h2 >> 29;
+            h3 = (h3 ^ w3) * 1099511628211ull; h3 ^= h3 >> 29;
+        }
+        for (; i < words; i += step) { uint64_t w; memcpy(&w, p + i * 8, 8); h0 = (h0 ^ w) * 1099511628211ull; h0 ^= h0 >> 29; }
+        h = h0 ^ (h1 * 0x9E3779B97F4A7C15ull) ^ (h2 * 0xC2B2AE3D27D4EB4Full) ^ (h3 * 0x165667B19E3779F9ull);
+        for (uint64_t j = words * 8; j < n; j++) { h ^= p[j]; h *= 1099511628211ull; }
+        return h ^ n ^ 0x5851F42D4C957F2Dull;  // (never equal to the one-lane value of the same bytes by construction)
+    }
     for (uint64_t i = 0; i < words; i += step) { uint64_t w; memcpy(&w, p + i * 8, 8); h = (h ^ w) * 1099511628211ull; h ^= h >> 29; }
     for (uint64_t i = words * 8; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
     return h ^ n;
@@ -1397,17 +1527,17 @@ static int tww_check(TexWW *w, const uint8_t *mem, uint64_t addr, uint64_t total
 }
 // TWW-END
 
-static pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;
-
 static void upload_scaled(VkCommandBuffer cb, TexBackend *b, VkSpan s, VkBufferImageCopy rg, uint32_t gw, uint32_t gh);
 
 static void upload_pending(TexBackend *b) {
+    b->no_r8dcc = true;  // (opt r8_dcc: the host's pixels in it)
     pthread_mutex_lock(&pending_lock);
     void *px = b->pending_rgba;
     uint32_t w = b->pending_w, h = b->pending_h, stride = b->pending_stride;
     b->pending_rgba = NULL;
     pthread_mutex_unlock(&pending_lock);
     if (!px) return;
+    vk_tex_wrote(b);
     bool scaled = b->scalable && (w != b->width || h != b->height);
     if (!scaled && w > b->width) w = b->width;
     if (!scaled && h > b->height) h = b->height;
@@ -1461,17 +1591,29 @@ static void upload_texture(NvnTexture *t, TexBackend *b, bool written) {
     prof_tex_checks++;
     SW_TALLY("tex/checks");
     if (t->flags & 0x10) b->dynamic = true;
-    if (full_hash_budget_frame != frame) { full_hash_budget_frame = frame; full_hash_budget = 4 << 20; }
+    if (full_hash_budget_frame != frame) { full_hash_budget_frame = frame; full_hash_budget = FULL_HASH_BUDGET; }
     const uint8_t *mem = (const uint8_t *)(uintptr_t)t->addr;
     static int always_full = -1;
     if (always_full < 0) always_full = getenv("SAVAGEWIND_TEX_FULLHASH") ? 1 : 0;
     bool full = b->dynamic || !b->uploaded || always_full;
+    // (opt tex_track) a static texture whose whole pages are kept read-only (textrack.c): not written since its last
+    // check, no hash at all (its partial end pages only); written, hashed whole (protected again first). One without is
+    // sampled as before, and protected at its next whole hash - but not when its sample changed (it is being written:
+    // dynamic from now on, most likely).
+    int tk = TT_OFF;
+    if (OPT_ON(TEX_TRACK) && !always_full) {
+        tk = full ? TT_SAMPLE : tex_track_check(b, t->addr, total);
+        if (tk == TT_SKIP) { SW_TALLY("tex/unwritten"); return; }
+        if (tk == TT_FULL) full = true;
+    }
     static int ww_state = -1, ww_validate;  // (the write watch is there, and the check is verified by a hash)
     if (ww_state < 0) {
         ww_state = plat_any_written(GUEST_LO, 4096) >= 0;
         ww_validate = getenv("SAVAGEWIND_TEX_WW_VALIDATE") != NULL;
     }
-    bool ww = ww_state && !always_full && (vk_cpu_opts() & 32);
+    // (cpuopts bit 32, Beta 1's write watch: Windows only today, plat_any_written is -1 elsewhere. Where opt tex_track
+    // acts (Linux) it is the check instead, so no texture is both protected and watched, nor skipped twice)
+    bool ww = ww_state && !always_full && !(TT_HERE && tk != TT_OFF) && (vk_cpu_opts() & 32);
     if (ww && !written && b->uploaded) {
         int st = tww_check(&b->ww, mem, t->addr, total);
         if (st == 0) {
@@ -1490,6 +1632,10 @@ static void upload_texture(NvnTexture *t, TexBackend *b, bool written) {
         }
     }
     if (!full && frame - b->full_frame >= 120 && full_hash_budget >= total) { full = true; full_hash_budget -= total; }
+    // (opt tex_track) one over that budget, never hashed whole by it: one every 8 frames is, to be protected
+    else if (tk == TT_SAMPLE && !full && total > FULL_HASH_BUDGET && frame - b->full_frame >= 120 && tex_track_wants(b, t, total))
+        full = true;
+    bool sampled = !full;
     if (!full) {
         prof_tex_samples++;
         SW_TALLY("tex/sampled");
@@ -1500,6 +1646,7 @@ static void upload_texture(NvnTexture *t, TexBackend *b, bool written) {
     if (b->dynamic) SW_TALLY("tex/full hash (dynamic)");
     else SW_TALLY("tex/full hash");
     SW_COUNT("tex full hash bytes", total);
+    if (b->track || (tk != TT_OFF && (!sampled || written))) tex_track_full(b, t, t->addr, total);  // (protect, then hash)
     bool armed = ww && tww_arm(&b->ww, mem, t->addr, total, b->dynamic, frame);  // (before the storage is read in full)
     uint64_t h = hash_full(mem, total);
     b->full_frame = frame;
@@ -1508,6 +1655,7 @@ static void upload_texture(NvnTexture *t, TexBackend *b, bool written) {
     if (b->uploaded && h != b->data_hash && !written) b->dynamic = true;
     b->data_hash = h;
     b->uploaded = true;
+    b->no_r8dcc = true;  // (opt r8_dcc: guest memory in it)
     perfcount_add(PC_TEX_BYTES, total);
     {   // (debugging) SAVAGEWIND_DUMP_RAW=<w>x<h>x<nvn format hex>: the guest storage of such textures as uploaded
         static const char *e = (const char *)1;
@@ -1600,6 +1748,126 @@ static void bc4_channel(const uint8_t *blocks, uint32_t wb, uint32_t hb, uint32_
         }
 }
 
+// ---- Sharper text / Sharper menus: the enlarging, off the frame
+// A sheet was enlarged (text_upscale) in the frame that first used it, on this thread: 3-18 ms each, and a menu brings
+// dozens at once - the map's first frame enlarged 49 sheets for 159 ms of its 214 (an M4, both settings at 4x), the
+// inventory's 32. Now a sheet of 128x128 texels or more goes up at once with its texels repeated (blocky, a frame or
+// a few), a thread of its own enlarges it, and the sheet goes up again when that is done (vk_tex: enl_key). Jobs are
+// told apart by the texels and how they are enlarged, not by the texture: the same sheet in two textures is enlarged
+// once, and a texture destroyed meanwhile leaves nothing to clean up. Results are kept ENL_KEEP_NS for a texture
+// made again (a menu closed and opened). SAVAGEWIND_SHARPER_SYNC=1: in the frame, as before.
+#define ENL_KEEP_NS 20000000000ull
+typedef struct EnlJob {
+    struct EnlJob *next;
+    uint64_t key, done_ns;
+    uint32_t pw, ph, s, cw, ch;
+    bool edges, done;
+    uint8_t *plain, *big;
+} EnlJob;
+static pthread_mutex_t enl_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t enl_cond = PTHREAD_COND_INITIALIZER;
+static EnlJob *enl_jobs;             // (enl_lock) every job, oldest first
+static _Atomic uint32_t enl_gen = 1; // moves on with every job done
+
+static void *enl_thread(void *arg) {
+    (void)arg;
+    prof_thread_name("sharper-sheets");
+    pthread_mutex_lock(&enl_lock);
+    for (;;) {
+        EnlJob *j = enl_jobs;
+        while (j && (j->done || !j->plain)) j = j->next;
+        if (!j) { pthread_cond_wait(&enl_cond, &enl_lock); continue; }
+        uint8_t *plain = j->plain;
+        j->plain = NULL;  // (taken)
+        pthread_mutex_unlock(&enl_lock);
+        if (!text_upscale(plain, j->pw, j->ph, j->s, j->edges, j->cw, j->ch, j->big))
+            memset(j->big, 0, (uint64_t)j->pw * j->s * j->ph * j->s);
+        free(plain);
+        pthread_mutex_lock(&enl_lock);
+        j->done = true;
+        j->done_ns = SDL_GetTicksNS();
+        atomic_fetch_add(&enl_gen, 1);
+    }
+    return NULL;
+}
+
+static bool enl_async(void) {
+    static int on = -1;
+    if (on < 0) on = !getenv("SAVAGEWIND_SHARPER_SYNC");
+    return on;
+}
+
+// (enl_lock) the job with this key; done ones past their time are let go on the way
+static EnlJob *enl_find(uint64_t key) {
+    uint64_t now = SDL_GetTicksNS();
+    EnlJob *found = NULL;
+    for (EnlJob **p = &enl_jobs; *p;) {
+        EnlJob *j = *p;
+        if (j->key == key) found = j;
+        else if (j->done && now - j->done_ns > ENL_KEEP_NS) {
+            *p = j->next;
+            free(j->big);
+            free(j);
+            continue;
+        }
+        p = &j->next;
+    }
+    return found;
+}
+
+// Whether the sheet a texture waits for (enl_key) has been enlarged: vk_tex asks when enl_gen has moved.
+static bool enl_ready(uint64_t key) {
+    pthread_mutex_lock(&enl_lock);
+    EnlJob *j = enl_find(key);
+    bool ready = !j || j->done;  // (no job any more: up again, which makes one)
+    pthread_mutex_unlock(&enl_lock);
+    return ready;
+}
+
+// `big` for a sheet: enlarged if that is done (true), else its texels repeated, with the enlarging queued (false).
+static bool enl_take(const uint8_t *plain, uint32_t pw, uint32_t ph, uint32_t s, bool edges, uint32_t cw, uint32_t ch, uint8_t *big,
+                     uint64_t *key_out) {
+    uint64_t texels = (uint64_t)pw * ph, key = hash_full(plain, texels);
+    key ^= ((uint64_t)pw << 40 | (uint64_t)ph << 20 | s << 2 | (edges ? 1 : 0)) * 0x9E3779B97F4A7C15ull ^ ((uint64_t)cw << 32 | ch) * 0xC2B2AE3D27D4EB4Full;
+    if (!key) key = 1;
+    *key_out = key;
+    pthread_mutex_lock(&enl_lock);
+    EnlJob *j = enl_find(key);
+    if (j && j->done) {
+        memcpy(big, j->big, texels * s * s);
+        pthread_mutex_unlock(&enl_lock);
+        return true;
+    }
+    if (!j && (j = calloc(1, sizeof *j))) {
+        *j = (EnlJob){.key = key, .pw = pw, .ph = ph, .s = s, .cw = cw, .ch = ch, .edges = edges,
+                      .plain = malloc(texels), .big = malloc(texels * s * s)};
+        if (!j->plain || !j->big) {
+            free(j->plain), free(j->big), free(j);
+            j = NULL;
+        } else {
+            memcpy(j->plain, plain, texels);
+            EnlJob **p = &enl_jobs;
+            while (*p) p = &(*p)->next;
+            *p = j;
+            static bool started;
+            if (!started) {
+                pthread_t th;
+                started = pthread_create(&th, NULL, enl_thread, NULL) == 0;
+                if (started) pthread_detach(th);
+            }
+            pthread_cond_signal(&enl_cond);
+        }
+    }
+    pthread_mutex_unlock(&enl_lock);
+    if (!j) return text_upscale(plain, pw, ph, s, edges, cw, ch, big) || (memset(big, 0, texels * s * s), true);
+    for (uint32_t y = 0; y < ph; y++) {  // the texels repeated s x s
+        uint8_t *row = big + (uint64_t)y * s * pw * s;
+        for (uint32_t x = 0; x < pw; x++) memset(row + (uint64_t)x * s, plain[(uint64_t)y * pw + x], s);
+        for (uint32_t k = 1; k < s; k++) memcpy(row + (uint64_t)k * pw * s, row, (uint64_t)pw * s);
+    }
+    return false;
+}
+
 // Gameplay > Sharper text: a font sheet, decoded and enlarged (create_image made its image for that)
 static void upload_text_sheet(VkCommandBuffer cb, NvnTexture *t, TexBackend *b, const LevelLayout *l, const uint8_t *src, bool linear,
                               uint32_t layer) {
@@ -1616,11 +1884,28 @@ static void upload_text_sheet(VkCommandBuffer cb, NvnTexture *t, TexBackend *b, 
     else memcpy(plain, blocks, (uint64_t)pw * ph);
     // (the menus' textures are shapes and glows, not a letter's coverage: interpolated only, no edges redrawn)
     const TextSheetInfo *ti = b->text_info;  // (NULL for the menus')
-    if (!text_upscale(plain, pw, ph, s, bc4 && !b->menu_tex, ti ? ti->cell_w : 0, ti ? ti->cell_h : 0, big))
+    bool edges = bc4 && !b->menu_tex, enlarged = true;
+    uint32_t cw = ti ? ti->cell_w : 0, ch = ti ? ti->cell_h : 0;
+    if (!layer) b->enl_key = 0;  // (an array's layers: the last one still being enlarged is the one waited for)
+    // A menu texture that is only fully off or fully on is a mask the layout cuts pieces with (#1317: the partial
+    // hearts' quarter masks, 32x32): interpolated, its edge turned into a ramp, and two pieces cut by complementary
+    // masks each covered part of the pixels along it, a light line between them. Such a mask is enlarged texel by texel.
+    bool hard_mask = b->menu_tex && pw <= 64 && ph <= 64;  // (a mask is small: the hearts' are 32x32; a large one-bit picture keeps its smooth edges)
+    for (uint64_t i = 0, n = (uint64_t)pw * ph; hard_mask && i < n; i++) hard_mask = plain[i] == 0 || plain[i] == 255;
+    if (hard_mask) {
+        for (uint32_t y = 0; y < dh; y++)
+            for (uint32_t x = 0; x < dw; x++) big[(uint64_t)y * dw + x] = plain[(uint64_t)(y / s) * pw + x / s];
+        static int nlog;
+        if (nlog++ < 20) LOG("[vk] sharper menus: %ux%u mask (nvn %#x) enlarged texel by texel\n", pw, ph, t->format);
+    } else if (enl_async() && (uint64_t)pw * ph >= 128 * 128) {
+        uint64_t key;
+        enlarged = enl_take(plain, pw, ph, s, edges, cw, ch, big, &key);
+        if (!enlarged) b->enl_key = key, b->enl_seen = atomic_load(&enl_gen);  // (up again when it is: vk_tex)
+    } else if (!text_upscale(plain, pw, ph, s, edges, cw, ch, big))
         memset(big, 0, (uint64_t)dw * dh);
     // (the glyphs drawn again from their outlines, before the lower levels are made from them. Until those are made,
     // the sheet goes up as enlarged, and again once they are: vk_tex.)
-    if (ti) {
+    if (ti && enlarged) {
         uint32_t gen = text_redraw_generation();  // (before: outlines made meanwhile still move it on)
         if (text_redraw_sheet(ti, layer, plain, pw, ph, big, s, vk_cache_dir()) < 0) b->text_wait = gen;
     }
@@ -1636,7 +1921,8 @@ static void upload_text_sheet(VkCommandBuffer cb, NvnTexture *t, TexBackend *b, 
                     big[(uint64_t)y * (w / 2) + x] = (uint8_t)((a[0] + a[1] + z[0] + z[1] + 2) / 4);
                 }
     }
-    LOG("[vk] sharper text: %ux%u sheet (nvn %#x) enlarged in %.0f ms\n", pw, ph, t->format, (SDL_GetTicksNS() - t0) / 1e6);
+    LOG("[vk] sharper text: %ux%u sheet (nvn %#x) %s in %.0f ms\n", pw, ph, t->format,
+        enlarged ? "enlarged" : "up as it is, enlarging on its thread", (SDL_GetTicksNS() - t0) / 1e6);
     free(blocks);
     free(plain);
     free(big);
@@ -1725,10 +2011,12 @@ VkSampler vk_glyph_sampler(void) {
 
 // Guest memory -> image for the levels in level_mask (bit per level), every layer or slice.
 static void upload_levels(NvnTexture *t, TexBackend *b, uint32_t level_mask) {
+    b->no_r8dcc = true;  // (opt r8_dcc: guest memory in it)
     const FormatInfo *fi = t->layout.fmt;
     VkFmt mf = fmt_of(t->format);
     if (!t->addr || t->target == 10 || !fi || !fi->bpb || !storage_readable(t, storage_size(t))) return;
     if (b->format != mf.vf && !b->astc_bw && !b->bc4_cpu) return;  // unsupported format: nothing sensible to copy
+    vk_tex_wrote(b);
     VkCommandBuffer cb = vk_upload_cmd();
     uint32_t layers = t->layout.layers ? t->layout.layers : 1;
     if (layers > b->layers && b->depth == 1) layers = b->layers;
@@ -1818,7 +2106,7 @@ static void upload_levels(NvnTexture *t, TexBackend *b, uint32_t level_mask) {
             // spent 284 ms in hw_illust_which and 55 ms in glyphs_apply on it. Those textures go through normal memory.
             uint8_t *mapped = NULL;
             if (lv == 0 && layer == 0 && !expand &&
-                (t->format == 0x01 || t->format == 0x0D || (t->format == 0x49 && t->width == 256 && t->height == 1024))) {
+                (t->format == 0x01 || t->format == 0x0D || ((t->format == 0x49 || t->format == 0x48 || t->format == 0x44) && glyphs_sheet_dims(t->width, t->height)))) {
                 uint8_t *m = malloc(sz);
                 if (m) mapped = lin, lin = m;
             }
@@ -1828,7 +2116,7 @@ static void upload_levels(NvnTexture *t, TexBackend *b, uint32_t level_mask) {
             } else {
                 tegra_deswizzle(src, lin, l.wb, l.hb, l.d, fi->bpb, l.block_height_log2, l.block_depth_log2);
             }
-            if (lv == 0 && layer == 0 && t->format == 0x49 && t->pool &&  // (the game's button glyphs: device icons)
+            if (lv == 0 && layer == 0 && (t->format == 0x49 || t->format == 0x48 || t->format == 0x44) && t->pool &&  // (button glyphs: device icons; BC3: a pack)
                 glyphs_apply(t->addr, t->pool->storage, t->pool->storage + t->pool->size, t->format, t->width,
                              t->height, lin, l.wb, l.hb))
                 b->glyph_gen = glyphs_generation();
@@ -2016,6 +2304,10 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
         b->text_wait = 0;
         upload_levels(t, b, ~0u);
     }
+    if (b->enl_key && b->enl_seen != atomic_load(&enl_gen)) {  // (a sheet up as it was: enlarged since? upload_text_sheet)
+        b->enl_seen = atomic_load(&enl_gen);
+        if (enl_ready(b->enl_key)) upload_levels(t, b, ~0u);
+    }
     // Levels nvnTextureWriteTexels filled go up now, also into an image the GPU draws into: BOTW writes level 0 of its
     // 32x32x32 noise that way and then renders the smaller levels from it (the noise stayed black: GPU-owned images
     // never read guest memory again).
@@ -2027,6 +2319,7 @@ TexBackend *vk_tex(NvnTexture *t, bool for_render) {
     if (for_render) {
         first_draw_from_memory(t, b);
         b->gpu_owned = true;
+        if (b->track) tex_track_drop(b);  // (opt tex_track: no longer checked, so no longer protected)
     } else if (!b->gpu_owned) {
         extern uint64_t prof_up_ns;
         uint64_t t0 = prof_up_ns != ~0ull ? SDL_GetTicksNS() : 0;
@@ -2041,6 +2334,7 @@ void renderer_mark_gpu_owned(NvnTexture *t) {
     TexBackend *b = tex_backend(t);
     first_draw_from_memory(t, b);
     b->gpu_owned = true;
+    if (b->track) tex_track_drop(b);  // (opt tex_track: as vk_tex for_render)
 }
 
 // Guest memory -> image for every level, whoever owns the image (exec.c: linear render targets the CPU wrote).
@@ -2056,11 +2350,15 @@ bool renderer_texture_scalable(NvnTexture *t) { return tex_backend(t)->scalable;
 // at the guest size, are dropped: the pass about to run writes it).
 void renderer_make_scalable(NvnTexture *t) { vk_make_scalable_like(t, NULL); }
 
-// ... at the scale of `like` (another attachment of the same pass; NULL: the scene's)
+// ... at the scale of `like` (another attachment of the same pass; NULL: the scene's). Never the shadow maps' scale:
+// BOTW copies each terrain tile it streams in into its layer of the terrain's arrays in a pass with a 512x512 depth
+// target, which the shadow rule takes. The array was made again at that scale (8192x8192x8 at Extreme) with the tiles
+// copied so far lost: after loading a save, the sand around was dark and without grass until a fast travel (#1574,
+// #1470). A colour target in such a pass keeps its size; the pass draws at it (the depth target is the bigger one).
 void vk_make_scalable_like(NvnTexture *t, NvnTexture *like) {
     TexBackend *b = tex_backend(t);
     uint8_t g = like ? tex_backend(like)->rs_group : RS_SCENE;
-    if (b->native_post || b->rs_group || !g || (t->target != 1 && t->target != 4) || t->samples > 1) return;  // (a group stays)
+    if (b->native_post || b->rs_group || !g || g == RS_SHADOW || (t->target != 1 && t->target != 4) || t->samples > 1) return;  // (a group stays)
     b->rs_group = g;
     destroy_image(b);
     create_image(t, b);
@@ -2103,19 +2401,22 @@ void vk_texture_drop_format_list(NvnTexture *t) {
     vk_full_barrier(cb);
     rec_CmdCopyImage(cb, old, VK_IMAGE_LAYOUT_GENERAL, b->image, VK_IMAGE_LAYOUT_GENERAL, n, r);
     vk_full_barrier(cb);
+    vk_tex_wrote(b);
     defer((Dead){.img = old, .mem = old_mem});
 }
 
 uint8_t vk_texture_scale_group(NvnTexture *t) { return tex_backend(t)->rs_group; }
 bool renderer_is_gpu_owned(NvnTexture *t) { return tex_backend(t)->gpu_owned; }
-void backend_pool_written(uint64_t addr, uint64_t size) { (void)addr; (void)size; }
 
 // Host-produced texel data (decoded video, any thread): applied on the render thread at the texture's next use.
 void renderer_upload_rgba(NvnTexture *t, const void *rgba, uint32_t w, uint32_t h, uint32_t stride) {
     TexBackend *b = t->backend;
     if (!b) return;  // the game binds the texture before decoding into it; first frames may arrive earlier
-    void *copy = malloc((size_t)stride * h);
-    memcpy(copy, rgba, (size_t)stride * h);
+    size_t bytes = (size_t)stride * h;
+    if (!bytes) return;
+    void *copy = malloc(bytes);
+    if (!copy) return;
+    memcpy(copy, rgba, bytes);
     pthread_mutex_lock(&pending_lock);
     free(b->pending_rgba);
     b->pending_rgba = copy;
@@ -2132,6 +2433,7 @@ static ViewEnt view_tab[VIEW_TAB];
 // Views may still be referenced by submitted or pending work: destroyed once that has completed.
 void vk_views_forget(TexBackend *b) { views_forget(b); }
 uint32_t vk_view_gen;  // bumped whenever a cached view may be destroyed (exec.c's per-frame texture memo)
+uint64_t vk_wgen;      // TexBackend.wgen's source (vk_tex_wrote)
 // (crash report, record.c) the image a view is of, from the view table; no lock: the process is going down
 void vk_view_describe(VkImageView v, char *s, size_t n) {
     if (!v) { snprintf(s, n, "(none)"); return; }
@@ -2168,8 +2470,8 @@ static void evict_idle_images(void) {
         idle_remove(b);
         images_remove(b);
         if (b->image) vk_hdr_image_gone(b->image);  // (a present record may still name it)
-        if (b->image) vmaDestroyImage(g_vk.vma, b->image, b->mem);
-        free(b->pending_rgba);
+        if (b->image) fsr_api_image_gone(b->image), vmaDestroyImage(g_vk.vma, b->image, b->mem);
+        pending_drop(b);
         free(b);
     }
 }
@@ -2291,6 +2593,7 @@ static bool bc4_decode(VkCommandBuffer cb, TexBackend *b);
 void vk_block_flush(VkCommandBuffer cb, TexBackend *b) {
     TexBackend *s = b->block;
     if (!s) return;
+    vk_tex_wrote(b);
     if (b->bc4_cpu) { bc4_decode(cb, b); return; }
     vk_full_barrier(cb);
     bool vol = b->base_type == VK_IMAGE_VIEW_TYPE_3D;  // (a 3D image's slice is a depth offset, an array's a layer)
@@ -2370,7 +2673,7 @@ static bool bc4d_init(void) {
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"},
                                       .layout = g_bc4d.pl};
-    VkResult r = vkCreateComputePipelines(g_vk.dev, VK_NULL_HANDLE, 1, &ci, NULL, &g_bc4d.pipe);
+    VkResult r = vk_create_compute_pipelines(VK_NULL_HANDLE, 1, &ci, &g_bc4d.pipe);
     vkDestroyShaderModule(g_vk.dev, m, NULL);
     if (r != VK_SUCCESS) goto fail;
     g_bc4d.ok = true;
@@ -2487,6 +2790,14 @@ VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool 
                     (unsigned long long)t->debug_id, t->format, t->width, t->height, t->depth, t->target, (int)fmt);
             return VK_NULL_HANDLE;
         }
+        if (!b->rt_noted && !ds) {  // (which colour targets the game marks compressible: SAVAGEWIND_VK_LEAN_USAGE=2)
+            b->rt_noted = true;
+            static int nlog;
+            if ((uint64_t)b->width * b->height > 512 * 512 && nlog++ < 100)
+                LOG("[vk] colour target #%llu %ux%u (image %ux%u, %u layers) drawn into: nvn fmt %#x flags %#x, format %d, "
+                    "%u listed view formats\n", (unsigned long long)t->debug_id, t->width, t->height, b->width, b->height,
+                    b->layers, t->format, t->flags, b->format, b->nview_fmt);
+        }
         if (b->base_type == VK_IMAGE_VIEW_TYPE_3D) {
             // One slice of one level (the view's layer is the slice), as a 2D view of the 2D-array-compatible image.
             // BOTW renders the levels of its 3D noise and an 8x8x8 light volume slice by slice.
@@ -2586,7 +2897,11 @@ static float sampler_aniso(const NvnSamplerDesc *d, bool aniso_ok) {
     return fminf((float)(1 << a), g_vk.props.limits.maxSamplerAnisotropy);
 }
 
-static float sampler_user_lod_bias(const NvnSamplerDesc *d) {
+// Video > Texture sharpness. The caller (exec.c) asks for it only for the game's own textures, not for those the GPU
+// draws (#1357): Vulkan adds a sampler's bias to explicit-level lookups too, and BOTW reads the mip chains it renders
+// (the scene's luminance for the exposure, the blurred captures, the reflection cube maps) by level, so with Ultra
+// they read the wrong level and Link, NPCs and fog changed brightness and colour with the camera.
+float vk_user_lod_bias(const NvnSamplerDesc *d) {
     if (d->min_filter <= 1 || d->compare_mode) return 0.0f;
     if (g_settings.tex_lod_bias == TEX_LOD_SHARP) return -0.5f;
     if (g_settings.tex_lod_bias == TEX_LOD_SHARPER) return -1.0f;
@@ -2602,9 +2917,16 @@ static pthread_mutex_t g_sampler_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static VkSampler sampler_create(const NvnSamplerDesc *d, float aniso);
 
-VkSampler vk_sampler(NvnSamplerDesc *d, bool aniso_ok, float bias) {
+VkSampler vk_sampler(NvnSamplerDesc *d, bool aniso_ok, float user_bias, float bias) {
     float an = sampler_aniso(d, aniso_ok);
-    float user_bias = sampler_user_lod_bias(d);
+    // (Texture sharpness with Anisotropic filtering: anisotropy already keeps the detail of surfaces seen at an angle,
+    // the level chosen by the footprint's short side, and a negative bias on top samples that side too coarsely:
+    // single-texel grain at the angles, ground and walls at the sides of the view, worst on rain-wet stone, where the
+    // wet lighting turns the grain into specks (#1335). Above 2x the bias goes no lower than -0.5 per doubling past
+    // 2x: 4x -1.0, 8x and 16x -0.5. SAVAGEWIND_FULL_LOD_BIAS=1: the full bias with any anisotropy)
+    static int full_bias = -1;
+    if (full_bias < 0) full_bias = getenv("SAVAGEWIND_FULL_LOD_BIAS") != NULL;
+    if (user_bias < 0 && !full_bias && an > 2) user_bias = fmaxf(user_bias, an >= 8 ? -0.5f : -1.0f);
     float total_bias = bias + user_bias;
     if (d->min_filter <= 1) total_bias = 0;  // (no mip levels: nothing to bias)
     int k = aniso_ok ? 1 : 0;

@@ -29,7 +29,8 @@
 #include "record.h"
 #include "vk13.h"
 
-#define VCAP (4u << 20)   // vertices a frame
+#define VCAP (4u << 20)   // vertices a frame at first (grown by cap_grow, up to VCAP_MAX)
+#define VCAP_MAX (16u << 20)
 #define ICAP (12u << 20)  // indices a frame
 #define MAX_GEO 16384
 #define NIDX 3            // index buffers: the CPU fills one while the GPU may still read the last frame's
@@ -38,9 +39,10 @@
 #define TRASH 0x7F000000  // rc_off of a draw that was not captured: past the buffer (the program clamps to its last slot)
 
 typedef struct { VkBuffer buf; VkDeviceMemory mem; uint64_t size, addr; void *ptr; } Buf;
-#define MESH_CAP (1u << 16)      // slots of the mesh table (half used at most)
+#define MESH_CAP (1u << 16)      // slots of the mesh table
+#define MESH_MAX (MESH_CAP / 4 * 3)  // ... in use at most, with the marks of the meshes let go
 #define PIDX_CAP (32u << 20)     // indices kept for the meshes
-#define AS_ARENA (384ull << 20)  // bytes of bottom-level structures
+#define AS_ARENA (384ull << 20)  // bytes of bottom-level structures at least at first (grown by meshes_reset, up to as_cap_max)
 #define SCRATCH_M (96ull << 20)  // build scratch a frame (mode 1 / 2)
 
 typedef struct { uint32_t vfirst, nverts, ifirst, ntris; uint8_t opaque, kind, cull; struct Mesh *mesh; } Geo;
@@ -51,6 +53,7 @@ typedef struct Mesh {
     VkAccelerationStructureKHR as;
     uint64_t as_addr, as_size, build_scratch, update_scratch, ihash;
     uint64_t seen, drawn;    // the last frame a draw asked for it / it was built or refitted
+    uint64_t seen_ns;        // (and when)
     uint64_t as_off, as_room;  // its structure's place in the arena
     uint32_t ifirst, count, lo, nverts;  // (count, nverts: of all its instances)
     uint32_t stride;                     // vertices an instance
@@ -81,6 +84,9 @@ static int ring;
 static VkAccelerationStructureKHR blas, tlas;
 static Geo *geos;
 static uint32_t ngeo, vcur, icur, ncam, tris_shadow;
+static uint32_t vcap = VCAP;  // the vertices the capture buffer holds
+static uint64_t vwant;        // the vertices of all of the frame's draws, with those that found no room
+static uint32_t sh_lost;      // the shadow maps' triangles that found no room this frame
 static uint64_t cur_frame = ~0ull, flushed_frame = ~0ull, n_flush, n_full, n_dropped, n_badcam;
 static bool have_origin, have_scene;
 static double origin[3];
@@ -135,6 +141,11 @@ static VkDescriptorSetLayout rlayout;
 static VkPipelineLayout rplayout;
 static VkPipeline refl_pipe;
 static VkDescriptorSet rsets[NRES];
+// The late pass's sets (rtr_reflect_late, after the water is drawn): the same frame's flush pass bound rsets[slot] and
+// gsets[slot] earlier in the same submission, and writing them again there while that command buffer was pending
+// (VUID-vkUpdateDescriptorSets-None-03047) gave the flush pass's dispatches the late pass's descriptors, or half of
+// them: on AMD's RDNA 4 driver a GPU page fault right after the reflections of the first frame (#1262)
+static VkDescriptorSet rsets_late[NRES], gsets_late[NRES];
 // The colour cache (the reflections of what is not on screen): CC_K cells a triangle of every kept mesh, at the mesh's
 // place in the kept indices (a third of it: the instance's custom index), each the lit colour the triangle's part had
 // when it was last seen on screen. fresh: the ranges of the meshes made since the last flush, cleared there.
@@ -159,27 +170,58 @@ static struct { uint32_t draws, verts; } late, late_log;  // scene draws after t
 static uint64_t cpu_ns, cpu_ns_log;  // the translating thread's time in here this frame (captures and the flush)
 static Mesh *meshes;
 static uint32_t n_meshes, n_tomb, pidx_cur, n_resets, scratch_align = 256, sweep_at;
-static uint64_t as_cur, as_used, n_evicted;
+static uint64_t as_cur, as_used, n_evicted, as_cap_max;
+static bool mesh_bad;  // (mesh_get's draw is one the structures can't hold at all, not one without room)
+static bool as_grow;  // (a mesh found no room in the structures' arena: the next reset makes it bigger)
 #define TOMB 2ull          // (a key: a mesh let go; real keys are odd)
 #define KEEP_FRAMES 240    // a mesh no draw asked for in this many frames is let go
+#define KEEP_NS 4000000000ull  // ... and in this long (240 frames is under a second at 280 fps)
+static uint64_t frame_ns;  // when this frame began
 // Room let go in the two arenas, taken again first-fit (a mesh that comes back asks for the sizes it had)
 typedef struct { uint64_t off, size; } Hole;
 static Hole *holes[2];  // [0] structures (bytes), [1] indices
 static uint32_t n_holes[2], holes_cap[2];
 static Buf pidx, as_arena, inst_ring[NIDX];
 static struct { uint64_t geo, frame; uint32_t n; } *ords;  // how many draws of a mesh so far this frame
-static struct { VkAccelerationStructureKHR as; uint64_t seq; } *dead;  // replaced structures, destroyed once unused
+// Replaced meshes: the structure destroyed, and its room in the arena and in the index buffer given back, once no
+// submission uses them. A mesh is replaced when its draw's indices change, so it was built or refit last frame, and
+// that submission can still be running (GPU overlap). Room given back at once went to the next new mesh of the frame,
+// whose indices the CPU writes straight into the host-visible index buffer: under the running refit, which then read
+// another mesh's indices (up to 2^21 past its first vertex) and fetched vertices out of the capture buffer. GPU page
+// faults and device lost on AMD (#1262, #1277, #1291), most of all right after a save is loaded (every mesh new).
+static struct { VkAccelerationStructureKHR as; uint64_t seq, as_off, as_room; uint32_t ifirst, count; } *dead;
 static uint32_t n_dead, dead_cap;
 static uint32_t build_budget = 600000;  // triangles built from nothing a frame (mode 1); the rest wait a frame
 
 // Video > Ray tracing and its rows (settings.h rt...). SAVAGEWIND_RT set (testing): the variables alone say what is
 // on, as before there were settings.
 static bool from_env(void) { return getenv("SAVAGEWIND_RT") != NULL; }
+// (the rows as they were when the device was made: what this process runs with)
+static struct { bool rt, shadows, reflections, opaque, indirect, offscreen; int resolution; } started;
 bool rtr_wanted(void) {
-    if (wanted < 0) { const char *e = getenv("SAVAGEWIND_RT"); wanted = e ? atoi(e) > 0 : g_settings.rt; }
+    if (wanted < 0) {
+        wanted = getenv("SAVAGEWIND_RT") ? atoi(getenv("SAVAGEWIND_RT")) > 0 : g_settings.rt;
+        started.rt = g_settings.rt, started.shadows = g_settings.rt_shadows, started.reflections = g_settings.rt_reflections;
+        started.opaque = g_settings.rt_opaque, started.indirect = g_settings.rt_indirect;
+        started.offscreen = g_settings.rt_offscreen, started.resolution = g_settings.rt_resolution;
+    }
     return wanted;
 }
 static bool supported;
+// The rows that take effect from the next start differ from what this process started with (main.c: PLAY on the start
+// screen, whose window made the device, then starts Savage Wind again straight into the game; #1363). Turning
+// opaque reflections, indirect light or off-screen reflections off is at once; the samples and distance are too.
+bool rtr_restart_needed(void) {
+    if (wanted < 0 || from_env() || !supported) return false;
+    if (g_settings.rt != started.rt) return true;
+    if (!g_settings.rt) return false;
+    return g_settings.rt_shadows != started.shadows || g_settings.rt_reflections != started.reflections ||
+           g_settings.rt_resolution != started.resolution || (g_settings.rt_opaque && !started.opaque) ||
+           (g_settings.rt_indirect && !started.indirect) || (g_settings.rt_offscreen && !started.offscreen);
+}
+// The game runs with ray tracing as it started (the F1 menu and the game's Options grey its rows and the presets of
+// the other kind: changing it takes the start screen, #1363)
+bool rtr_started_with(void) { return wanted > 0 && supported; }
 void rtr_set_supported(bool can) { supported = can; }
 bool rtr_supported(void) { return supported; }
 bool rtr_on(void) { return dev_ok; }
@@ -283,7 +325,14 @@ static void buf_free(Buf *b) {
     *b = (Buf){0};
 }
 
+static bool buf_try_make(Buf *b, uint64_t size, VkBufferUsageFlags usage, bool host);
+
 static void buf_make(Buf *b, uint64_t size, VkBufferUsageFlags usage, bool host) {
+    if (!buf_try_make(b, size, usage, host)) FATAL("[rt] no memory for a ray tracing buffer (%llu MB)\n", (unsigned long long)(size >> 20));
+}
+
+// A buffer, or false with nothing made (no memory for it)
+static bool buf_try_make(Buf *b, uint64_t size, VkBufferUsageFlags usage, bool host) {
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
                              .usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     VK_CHECK(vkCreateBuffer(g_vk.dev, &bi, NULL, &b->buf));
@@ -299,13 +348,18 @@ static void buf_make(Buf *b, uint64_t size, VkBufferUsageFlags usage, bool host)
     if (t == ~0u) FATAL("[rt] no memory type for a ray tracing buffer\n");
     VkMemoryAllocateFlagsInfo fl = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &fl, .allocationSize = mr.size, .memoryTypeIndex = t};
-    VK_CHECK(vkAllocateMemory(g_vk.dev, &ai, NULL, &b->mem));
+    if (vkAllocateMemory(g_vk.dev, &ai, NULL, &b->mem) != VK_SUCCESS) {
+        vkDestroyBuffer(g_vk.dev, b->buf, NULL);
+        *b = (Buf){0};
+        return false;
+    }
     VK_CHECK(vkBindBufferMemory(g_vk.dev, b->buf, b->mem, 0));
     b->size = size;
     b->ptr = NULL;
     if (host) VK_CHECK(vkMapMemory(g_vk.dev, b->mem, 0, VK_WHOLE_SIZE, 0, &b->ptr));
     VkBufferDeviceAddressInfo da = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = b->buf};
     b->addr = fn.buf_addr(g_vk.dev, &da);
+    return true;
 }
 
 // Everything submitted so far is done on the GPU (before something it may use is destroyed; what is recorded for the
@@ -313,6 +367,29 @@ static void buf_make(Buf *b, uint64_t size, VkBufferUsageFlags usage, bool host)
 static void wait_idle(void) {
     uint64_t s = vk_pending_seq();
     if (s > 1) vk_wait_seq(s - 1);
+}
+
+// An image let go: destroyed once the pending submission is done, not at once. Passes already recorded for it (the
+// lighting reading the reflections and the indirect light) may use it, and wait_idle does not cover them: a flush that
+// came late in the frame, for a target of half the size, destroyed the images they read and the device was lost (#1686).
+// (vk_defer_image is for VMA's allocations: these have memory of their own)
+static struct { VkImage im; VkImageView view; VkDeviceMemory mem; uint64_t seq; } *old_img;
+static uint32_t n_old_img, old_img_cap;
+static void image_retire(VkImage *im, VkImageView *view, VkDeviceMemory *mem) {
+    if (n_old_img == old_img_cap) old_img = realloc(old_img, sizeof *old_img * (old_img_cap = old_img_cap ? old_img_cap * 2 : 16));
+    old_img[n_old_img].im = *im, old_img[n_old_img].view = *view, old_img[n_old_img].mem = *mem;
+    old_img[n_old_img++].seq = vk_pending_seq();
+    *im = VK_NULL_HANDLE, *view = VK_NULL_HANDLE, *mem = VK_NULL_HANDLE;
+}
+static void images_free_old(void) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < n_old_img; i++) {
+        if (vk_completed_seq() < old_img[i].seq) { old_img[n++] = old_img[i]; continue; }
+        vkDestroyImageView(g_vk.dev, old_img[i].view, NULL);
+        vkDestroyImage(g_vk.dev, old_img[i].im, NULL);
+        vkFreeMemory(g_vk.dev, old_img[i].mem, NULL);
+    }
+    n_old_img = n;
 }
 
 static const char *k_check_src =
@@ -441,6 +518,15 @@ static const char *k_shadow_src =
     "    while (rayQueryProceedEXT(q)) { cand = true; rayQueryTerminateEXT(q); }\n"
     "    if (cand) { lit += 1.0; thru += 1.0; }\n"
     "    else if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) lit += 1.0;\n"
+    "  }\n"
+    // (a caster nearer than the rays start, such as the boots on the ground they stand on: the cascades decide there
+    //  too, so a character's shadow reaches its feet, #1240)
+    "  if (lit > thru) {\n"
+    "    rayQueryEXT q;\n"
+    "    rayQueryInitializeEXT(q, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT, uint(depth01), o, 0.0, sun.xyz,\n"
+    "                          float((flip_y >> 8) & 0xFFF) * 0.01 + float(flip_y >> 20) * 0.001 * dist);\n"
+    "    while (rayQueryProceedEXT(q)) {}\n"
+    "    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT) thru = lit;\n"
     "  }\n"
     "  vec2 lt = mix(vec2(1.0), vec2(lit, thru) / float(nr), keep);\n"
     "  imageStore(out_img, p, vec4(lt.x, 1.0, lt.y, min(clip_w(d * 2.0 - 1.0), 60000.0)));\n"
@@ -873,11 +959,12 @@ static const char *k_gi_src =
     "  if ((mode & 255) == 10 || (mode & 255) == 11) imageStore(dbg_img, p, vec4(dbg, 1.0));\n"
     "}\n";
 
+#define CAP_USAGE (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR)
 static void init(void) {
     if (inited) return;
     inited = true;
     geos = malloc(sizeof *geos * MAX_GEO);
-    buf_make(&cap, (uint64_t)VCAP * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, false);
+    buf_make(&cap, (uint64_t)vcap * 16, CAP_USAGE, false);
     for (int i = 0; i < NIDX; i++)
         buf_make(&idx[i], (uint64_t)ICAP * 4, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, true);
     buf_make(&inst_buf, sizeof(VkAccelerationStructureInstanceKHR), VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, true);
@@ -885,7 +972,24 @@ static void init(void) {
         meshes = calloc(MESH_CAP, sizeof *meshes);
         ords = calloc(MESH_CAP, sizeof *ords);
         buf_make(&pidx, (uint64_t)PIDX_CAP * 4, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, true);
-        buf_make(&as_arena, AS_ARENA, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false);
+        {   // (how far it may grow: an eighth of the largest video memory heap, at most 1.5 GB. It starts at a sixteenth,
+            //  at least AS_ARENA: growing empties it, a frame of full builds and a few with the game's own shadows, and
+            //  open areas held 470 MB on an RTX 5070 Ti, more on AMD; a 16 GB card starts at 1 GB, an 8 GB one at 512 MB)
+            VkPhysicalDeviceMemoryProperties mp;
+            vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mp);
+            uint64_t heap = 0;
+            for (uint32_t i = 0; i < mp.memoryHeapCount; i++)
+                if ((mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mp.memoryHeaps[i].size > heap) heap = mp.memoryHeaps[i].size;
+            as_cap_max = heap / 8 < (1536ull << 20) ? heap / 8 : (1536ull << 20);
+            if (as_cap_max < AS_ARENA) as_cap_max = AS_ARENA;
+            uint64_t first = (heap / 16) & ~((1ull << 20) - 1);
+            if (first < AS_ARENA) first = AS_ARENA;
+            if (first > as_cap_max) first = as_cap_max;
+            if (!buf_try_make(&as_arena, first, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false))
+                buf_make(&as_arena, first = AS_ARENA, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false);
+            LOG("[rt] mesh structures: %llu MB (may grow to %llu MB)\n", (unsigned long long)(first >> 20),
+                (unsigned long long)(as_cap_max >> 20));
+        }
         buf_make(&scratch, SCRATCH_M, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
         for (int i = 0; i < NIDX; i++)
             buf_make(&inst_ring[i], (uint64_t)MAX_GEO * sizeof(VkAccelerationStructureInstanceKHR),
@@ -901,9 +1005,9 @@ static void init(void) {
         {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};  // (the shadow filter's history)
     VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 5, .pBindings = lb};
     VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &li, NULL, &dlayout));
-    VkDescriptorPoolSize ps_[4] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 5 * NRES}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 17 * NRES},
-                                   {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 9 * NRES}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6 * NRES}};
-    VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 5 * NRES, .poolSizeCount = 4, .pPoolSizes = ps_};
+    VkDescriptorPoolSize ps_[4] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 7 * NRES}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 27 * NRES},
+                                   {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 15 * NRES}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8 * NRES}};
+    VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 7 * NRES, .poolSizeCount = 4, .pPoolSizes = ps_};
     VK_CHECK(vkCreateDescriptorPool(g_vk.dev, &pi, NULL, &dpool));
     for (int i = 0; i < NRES; i++) {
         VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool,
@@ -919,16 +1023,16 @@ static void init(void) {
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = playout,
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"}};
-    VK_CHECK(vkCreateComputePipelines(g_vk.dev, VK_NULL_HANDLE, 1, &ci, NULL, &pipe));
+    VK_CHECK(vk_create_compute_pipelines(VK_NULL_HANDLE, 1, &ci, &pipe));
     if (rtr_shadows()) {
         VkShaderModule sm = vk_compile_glsl(k_shadow_src, STAGE_COMPUTE, "rt_shadow");
         if (!sm) FATAL("[rt] the shadow shader did not compile\n");
         ci.stage.module = sm;
-        VK_CHECK(vkCreateComputePipelines(g_vk.dev, VK_NULL_HANDLE, 1, &ci, NULL, &shadow_pipe));
+        VK_CHECK(vk_create_compute_pipelines(VK_NULL_HANDLE, 1, &ci, &shadow_pipe));
         VkShaderModule bm = vk_compile_glsl(k_blur_src, STAGE_COMPUTE, "rt_blur");
         if (!bm) FATAL("[rt] the shadow filter did not compile\n");
         ci.stage.module = bm;
-        VK_CHECK(vkCreateComputePipelines(g_vk.dev, VK_NULL_HANDLE, 1, &ci, NULL, &blur_pipe));
+        VK_CHECK(vk_create_compute_pipelines(VK_NULL_HANDLE, 1, &ci, &blur_pipe));
         for (int i = 0; i < NRES; i++) {
             VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool,
                                               .descriptorSetCount = 1, .pSetLayouts = &dlayout};
@@ -959,12 +1063,12 @@ static void init(void) {
         VkComputePipelineCreateInfo rci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = rplayout,
                                            .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                      .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = rm, .pName = "main"}};
-        VK_CHECK(vkCreateComputePipelines(g_vk.dev, VK_NULL_HANDLE, 1, &rci, NULL, &refl_pipe));
+        VK_CHECK(vk_create_compute_pipelines(VK_NULL_HANDLE, 1, &rci, &refl_pipe));
         cc_on = mode && (getenv("SAVAGEWIND_RT_REFL_CACHE") ? atoi(getenv("SAVAGEWIND_RT_REFL_CACHE")) != 0 : from_env() || g_settings.rt_offscreen);
         VkShaderModule fm = vk_compile_glsl(k_fill_src, STAGE_COMPUTE, "rt_fill");
         if (!fm) FATAL("[rt] the colour cache's shader did not compile\n");
         rci.stage.module = fm;
-        VK_CHECK(vkCreateComputePipelines(g_vk.dev, VK_NULL_HANDLE, 1, &rci, NULL, &fill_pipe));
+        VK_CHECK(vk_create_compute_pipelines(VK_NULL_HANDLE, 1, &rci, &fill_pipe));
         // (without the cache: a few cells, so the binding has something)
         buf_make(&ccache, cc_on ? (uint64_t)(PIDX_CAP / 3 + 1) * CC_K * 4 : 4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
         LOG("[rt] reflections: the colour cache %s, %u MB\n", cc_on ? "on" : "off", (unsigned)(ccache.size >> 20));
@@ -972,6 +1076,7 @@ static void init(void) {
             VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool,
                                               .descriptorSetCount = 1, .pSetLayouts = &rlayout};
             VK_CHECK(vkAllocateDescriptorSets(g_vk.dev, &ai, &rsets[i]));
+            VK_CHECK(vkAllocateDescriptorSets(g_vk.dev, &ai, &rsets_late[i]));
         }
         if (rtr_indirect()) {
             // (SAVAGEWIND_RT_GI_STRENGTH=<x>: how much of the light sent back is added; SAVAGEWIND_RT_GI_RANGE=<m>: how far
@@ -986,11 +1091,12 @@ static void init(void) {
             if (!gm) FATAL("[rt] the indirect light's shader did not compile\n");
             rci.stage.module = gm;
             rci.stage.pSpecializationInfo = &spi;
-            VK_CHECK(vkCreateComputePipelines(g_vk.dev, VK_NULL_HANDLE, 1, &rci, NULL, &gi_pipe));
+            VK_CHECK(vk_create_compute_pipelines(VK_NULL_HANDLE, 1, &rci, &gi_pipe));
             for (int i = 0; i < NRES; i++) {
                 VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool,
                                                   .descriptorSetCount = 1, .pSetLayouts = &rlayout};
                 VK_CHECK(vkAllocateDescriptorSets(g_vk.dev, &ai, &gsets[i]));
+                VK_CHECK(vkAllocateDescriptorSets(g_vk.dev, &ai, &gsets_late[i]));
             }
             LOG("[rt] indirect light: strength %.2f, rays up to %.0f m, in the shade %.2f to %.2f\n", sv[0], sv[1], sv[2], sv[3]);
         }
@@ -1000,7 +1106,47 @@ static void init(void) {
     VkQueryPoolCreateInfo ci2 = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
                                  .queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, .queryCount = NRES};
     VK_CHECK(vkCreateQueryPool(g_vk.dev, &ci2, NULL, &cpool));
-    LOG("[rt] buffers: %u MB of vertices, %u x %u MB of indices\n", (unsigned)((uint64_t)VCAP * 16 >> 20), NIDX, (unsigned)((uint64_t)ICAP * 4 >> 20));
+    LOG("[rt] buffers: %u MB of vertices, %u x %u MB of indices\n", (unsigned)(cap.size >> 20), NIDX, (unsigned)((uint64_t)ICAP * 4 >> 20));
+}
+
+// A device fault's address, named against ray tracing's buffers (#1291: a "read invalid" on AMD in the first frames
+// after a save loads): the buffer holding it, or the nearest one below and above it
+void rtr_name_address(uint64_t a) {
+    if (!inited) return;
+    struct { const char *name; const Buf *b; } k[] = {
+        {"captured vertices", &cap}, {"indices 0", &idx[0]}, {"indices 1", &idx[1]}, {"indices 2", &idx[2]},
+        {"mesh indices", &pidx}, {"mesh structures", &as_arena}, {"build scratch", &scratch}, {"top level", &tlas_buf},
+        {"one structure", &blas_buf}, {"instance", &inst_buf}, {"instances 0", &inst_ring[0]}, {"instances 1", &inst_ring[1]},
+        {"instances 2", &inst_ring[2]}, {"colour cache", &ccache}, {"stats", &stats}};
+    const char *below = NULL, *above = NULL;
+    uint64_t db = ~0ull, da = ~0ull;
+    for (size_t i = 0; i < sizeof k / sizeof *k; i++) {
+        const Buf *b = k[i].b;
+        if (!b->addr || !b->size) continue;
+        if (a >= b->addr && a < b->addr + b->size) {
+            LOG("[rt] the fault's address is in %s, at +%#llx of %#llx\n", k[i].name, (unsigned long long)(a - b->addr),
+                (unsigned long long)b->size);
+            if (b == &as_arena && meshes) {  // (whose structure: a mesh of the table, or one let go)
+                uint64_t o = a - b->addr;
+                for (uint32_t m = 0; m < MESH_CAP; m++)
+                    if (meshes[m].key && o >= meshes[m].as_off && o < meshes[m].as_off + meshes[m].as_room)
+                        LOG("[rt]   a mesh's: built %u, seen frame %llu, drawn %llu (now %llu), %u triangles\n", meshes[m].built,
+                            (unsigned long long)meshes[m].seen, (unsigned long long)meshes[m].drawn, (unsigned long long)cur_frame,
+                            meshes[m].count / 3);
+                for (uint32_t d = 0; d < n_dead; d++)
+                    if (o >= dead[d].as_off && o < dead[d].as_off + dead[d].as_room)
+                        LOG("[rt]   a mesh let go: submission %llu (done %llu)\n", (unsigned long long)dead[d].seq,
+                            (unsigned long long)vk_completed_seq());
+            }
+            return;
+        }
+        if (a >= b->addr + b->size && a - (b->addr + b->size) < db) db = a - (b->addr + b->size), below = k[i].name;
+        if (a < b->addr && b->addr - a < da) da = b->addr - a, above = k[i].name;
+    }
+    LOG("[rt] the fault's address is in none of ray tracing's buffers: %#llx past the end of %s, %#llx before %s "
+        "(meshes %u, mesh indices used %u of %u, structures %llu of %llu bytes, vertices this frame %u of %u)\n",
+        (unsigned long long)db, below ? below : "-", (unsigned long long)da, above ? above : "-", n_meshes, pidx_cur, PIDX_CAP,
+        (unsigned long long)as_cur, (unsigned long long)as_arena.size, vcur, vcap);
 }
 
 VkDescriptorBufferInfo rtr_cap_info(void) {
@@ -1078,8 +1224,22 @@ static void results_take(bool all) {
     }
 }
 
+// A room let go: one with the holes next to it, and given back to the end when it reaches it. Holes kept apart cut
+// the arenas into rooms too small for a mesh, and each mesh that found none reset the whole table (at 280 fps, where
+// meshes come and go five times as often, 1298 resets in a session: their frames lacked the shadow maps' meshes and
+// kept the game's own shadows, which flashed in and out, #1338)
 static void hole_add(int a, uint64_t off, uint64_t size) {
     if (!size) return;
+    for (uint32_t i = 0; i < n_holes[a];) {
+        Hole *h = &holes[a][i];
+        if (h->off + h->size == off) off = h->off, size += h->size;
+        else if (off + size == h->off) size += h->size;
+        else { i++; continue; }
+        *h = holes[a][--n_holes[a]];
+        i = 0;  // (grown: a hole already passed may touch it now)
+    }
+    if (a == 0 && off + size == as_cur) { as_cur = off; return; }
+    if (a == 1 && off + size == pidx_cur) { pidx_cur = (uint32_t)off; return; }
     if (n_holes[a] == holes_cap[a]) holes[a] = realloc(holes[a], sizeof(Hole) * (holes_cap[a] = holes_cap[a] ? holes_cap[a] * 2 : 1024));
     holes[a][n_holes[a]++] = (Hole){off, size};
 }
@@ -1096,21 +1256,41 @@ static bool hole_take(int a, uint64_t size, uint64_t *off) {
     return false;
 }
 
-// Meshes no draw asked for in a while are let go, a part of the table a frame (their structures are in no frame the
-// GPU still has: they were last used KEEP_FRAMES ago); the table is made again when it holds too many of their marks.
+// A mesh let go: its structure is in no frame the GPU still has (it was last used KEEP_FRAMES ago)
+static void mesh_drop(Mesh *m) {
+    if (m->as) fn.destroy(g_vk.dev, m->as, NULL);
+    hole_add(0, m->as_off, m->as_room);
+    hole_add(1, m->ifirst, m->count);
+    as_used -= m->as_room;
+    *m = (Mesh){.key = TOMB};
+    n_meshes--, n_tomb++, n_evicted++;
+}
+
+// No room for a new mesh: every mesh no draw asked for in KEEP_FRAMES frames is let go now, however recently in time,
+// before the whole table is. At 280 fps the meshes of the last 4 s filled the arena on AMD (its structures are bigger:
+// 200-290 bytes a triangle) and each reset rebuilt everything, frames with the game's own shadows: flashing (#1338).
+// Only the marks are left in the table (this frame's draws point into it); meshes_sweep makes it again.
+static bool meshes_make_room(void) {
+    uint64_t before = n_evicted;
+    for (uint32_t i = 0; i < MESH_CAP; i++)
+        if ((meshes[i].key & 1) && meshes[i].seen + KEEP_FRAMES < cur_frame) mesh_drop(&meshes[i]);
+    return n_evicted != before;
+}
+
+// Meshes no draw asked for in a while are let go, a part of the table a frame; the table is made again when it holds
+// too many of their marks.
 static void meshes_sweep(void) {
     for (uint32_t i = 0; i < MESH_CAP / 64; i++) {
         Mesh *m = &meshes[sweep_at];
         sweep_at = (sweep_at + 1) & (MESH_CAP - 1);
-        if (!(m->key & 1) || m->seen + KEEP_FRAMES >= cur_frame) continue;
-        if (m->as) fn.destroy(g_vk.dev, m->as, NULL);
-        hole_add(0, m->as_off, m->as_room);
-        hole_add(1, m->ifirst, m->count);
-        as_used -= m->as_room;
-        *m = (Mesh){.key = TOMB};
-        n_meshes--, n_tomb++, n_evicted++;
+        if (!(m->key & 1) || m->seen + KEEP_FRAMES >= cur_frame || frame_ns - m->seen_ns < KEEP_NS) continue;
+        mesh_drop(m);
     }
-    if (n_tomb < MESH_CAP / 8) return;
+    // (made again in time: a mesh's mark is room only once the table is. Open areas at a high draw distance keep 25000
+    //  meshes, and with their marks they filled the half of it that was used: everything was let go and built again, a
+    //  flash of the game's own shadows, #1338)
+    if (n_tomb < MESH_CAP / 8 && n_meshes + n_tomb < MESH_MAX - MESH_CAP / 16) return;
+    if (n_tomb < MESH_CAP / 64) return;  // (full of meshes: making it again would gain nothing)
     Mesh *old = meshes;
     meshes = calloc(MESH_CAP, sizeof *meshes);
     for (uint32_t i = 0; i < MESH_CAP; i++) {
@@ -1123,34 +1303,102 @@ static void meshes_sweep(void) {
     n_tomb = 0;
 }
 
-static void new_frame(uint64_t frame) {
+// (the mesh table full in the middle of a frame: made again at the next frame's start, #1586)
+static bool reset_wanted;
+static void meshes_reset(void);
+
+// The last frame's draws did not fit in the capture buffer: a bigger one from this frame on. A mesh takes the range of
+// its lowest to its highest index, and a shrine is a few vertex buffers of tens of thousands of vertices drawn by short
+// index lists of what is in view, all over them: 120 draws of 100000 indices took 2.5 million of the 4 million vertices,
+// and the draws after them (shadow casters, characters) were missing from the structure (#1686). The old buffer is let go
+// once no submission uses it: draws already recorded write to it, and the draw that began this frame has it in its set.
+static struct { Buf b; uint64_t seq; } cap_old;
+static bool cap_grow(void) {
+    if (cap_old.b.buf && cap_old.seq <= vk_completed_seq()) buf_free(&cap_old.b);
+    static uint32_t most = VCAP_MAX;
+    uint64_t lim = g_vk.props.limits.maxStorageBufferRange / 16;
+    if (most > lim) most = (uint32_t)lim;
+    if (vwant < vcap || vcap >= most || cap_old.b.buf) return false;
+    uint64_t n = (vwant + vwant / 4 + (1u << 20) - 1) & ~(uint64_t)((1u << 20) - 1);
+    if (n > most) n = most;
+    Buf b = {0};
+    if (!buf_try_make(&b, n * 16, CAP_USAGE, false)) {
+        LOG("[rt] captured vertices: no video memory for %u MB, staying at %u MB\n", (unsigned)(n * 16 >> 20), (unsigned)(cap.size >> 20));
+        most = vcap;
+        return false;
+    }
+    LOG("[rt] captured vertices: %u MB did not hold a frame's %llu, now %u MB\n", (unsigned)(cap.size >> 20), (unsigned long long)vwant,
+        (unsigned)(n * 16 >> 20));
+    cap_old.b = cap, cap_old.seq = vk_pending_seq();
+    cap = b, vcap = (uint32_t)n;
+    return true;
+}
+
+static bool new_frame(uint64_t frame) {  // false: the draw that begins it can't be captured (cap_grow)
     if (ngeo) n_dropped++;  // (captured and never built: no draw asked for the flush)
     cur_frame = frame;
-    ngeo = vcur = icur = ncam = tris_shadow = 0;
+    frame_ns = SDL_GetTicksNS();
+    ngeo = vcur = icur = ncam = tris_shadow = sh_lost = 0;
+    bool grown = cap_grow();
+    images_free_old();
+    vwant = 0;
+    if (reset_wanted) reset_wanted = false, meshes_reset();
+    as_grow = false;  // (a mesh that found no room last frame and then found some: no reason to grow)
     have_origin = have_scene = have_eye = have_sun = memo_ok = false;
     ring = (ring + 1) % NIDX;
     if (idx_seq[ring] > vk_completed_seq()) vk_wait_seq(idx_seq[ring]);
     results_take(false);
     uint32_t k = 0;
     for (uint32_t i = 0; i < n_dead; i++) {
-        if (dead[i].seq <= vk_completed_seq()) fn.destroy(g_vk.dev, dead[i].as, NULL);
-        else dead[k++] = dead[i];
+        if (dead[i].seq <= vk_completed_seq()) {
+            if (dead[i].as) fn.destroy(g_vk.dev, dead[i].as, NULL);
+            hole_add(0, dead[i].as_off, dead[i].as_room);
+            hole_add(1, dead[i].ifirst, dead[i].count);
+        } else dead[k++] = dead[i];
     }
     n_dead = k;
     if (mode) meshes_sweep();
+    return !grown;
 }
 
-static void dead_add(VkAccelerationStructureKHR as) {
+static void dead_add(const Mesh *m) {
     if (n_dead == dead_cap) dead = realloc(dead, sizeof *dead * (dead_cap = dead_cap ? dead_cap * 2 : 256));
-    dead[n_dead].as = as;
+    dead[n_dead].as = m->as;
+    dead[n_dead].as_off = m->as_off, dead[n_dead].as_room = m->as_room;
+    dead[n_dead].ifirst = m->ifirst, dead[n_dead].count = m->count;
     dead[n_dead++].seq = vk_pending_seq();
 }
 
 // The mesh table full, or no room for indices or structures: everything is let go and made again as it is drawn (a
-// frame of full builds; what a budget and an eviction by age will replace)
+// frame of full builds). When it was the structures', their arena grows by half (up to as_cap_max): AMD's structures
+// are 1.5 to 2 times NVIDIA's, and on an RX 9070 XT at 280 fps the meshes in use filled 384 MB every few seconds, each
+// time a frame with the game's own shadows: flashing (#1338)
 static void meshes_reset(void) {
+    LOG("[rt] meshes: all made again (%u kept and %u marks of %u, %u of %u indices, %llu of %llu MB of structures)\n", n_meshes, n_tomb,
+        MESH_MAX, pidx_cur, PIDX_CAP, (unsigned long long)(as_cur >> 20), (unsigned long long)(as_arena.size >> 20));
     wait_idle();
+    // (the last frame's reflections, traced again after the water or blended into their history, are recorded later
+    //  in this frame: they would trace its top level, whose meshes are let go here and whose indices and colours the
+    //  new meshes write over at once)
+    late_pending = hist_pending = false;
     for (uint32_t i = 0; i < MESH_CAP; i++) if (meshes[i].key && meshes[i].as) fn.destroy(g_vk.dev, meshes[i].as, NULL);
+    for (uint32_t i = 0; i < n_dead; i++) if (dead[i].as) fn.destroy(g_vk.dev, dead[i].as, NULL);  // (their room: the arenas start over)
+    n_dead = 0;
+    if (as_grow && as_arena.size < as_cap_max) {  // (no structure is left in it now, and the GPU is done with it)
+        uint64_t size = (as_arena.size + as_arena.size / 2 + (1ull << 20) - 1) & ~((1ull << 20) - 1), old = as_arena.size;
+        if (size > as_cap_max) size = as_cap_max;
+        buf_free(&as_arena);
+        if (buf_try_make(&as_arena, size, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false)) {
+            LOG("[rt] mesh structures: %llu MB did not hold the meshes in use, now %llu MB (at most %llu MB)\n",
+                (unsigned long long)(old >> 20), (unsigned long long)(size >> 20), (unsigned long long)(as_cap_max >> 20));
+        } else {
+            LOG("[rt] mesh structures: no video memory for %llu MB, staying at %llu MB\n", (unsigned long long)(size >> 20),
+                (unsigned long long)(old >> 20));
+            as_cap_max = old;
+            buf_make(&as_arena, old, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false);
+        }
+    }
+    as_grow = false;
     memset(meshes, 0, sizeof *meshes * MESH_CAP);
     n_meshes = n_tomb = pidx_cur = 0;
     cc_all = true, n_fresh = 0;
@@ -1177,6 +1425,7 @@ static uint64_t index_hash(uint64_t iaddr, uint32_t itype, uint32_t count) {
 
 // The mesh of a draw (mode 1 / 2): found, or made (its indices copied, its structure given room). NULL: no room.
 static Mesh *mesh_get(uint64_t geo, uint64_t iaddr, uint32_t itype, uint32_t count1, uint32_t first, uint32_t inst, bool opaque) {
+    mesh_bad = false;
     uint32_t count = count1 * inst;  // (an instanced draw: its instances one after the other, as one mesh)
     uint32_t os = (uint32_t)(geo * 0x9E3779B97F4A7C15ull >> 48) & (MESH_CAP - 1);
     while (ords[os].frame == cur_frame && ords[os].geo != geo) os = (os + 1) & (MESH_CAP - 1);
@@ -1186,8 +1435,8 @@ static Mesh *mesh_get(uint64_t geo, uint64_t iaddr, uint32_t itype, uint32_t cou
     while (meshes[ms].key && meshes[ms].key != key) ms = (ms + 1) & (MESH_CAP - 1);
     Mesh *m = &meshes[ms];
     uint64_t ih = mvec_mix(iaddr ? index_hash(iaddr, itype, count1) : mvec_mix(count1, first), inst);
-    if (m->key && m->ihash == ih && m->count == count && m->opaque == opaque) { m->seen = cur_frame; return m; }
-    if (!m->key && n_meshes + n_tomb >= MESH_CAP / 2) return NULL;
+    if (m->key && m->ihash == ih && m->count == count && m->opaque == opaque) { m->seen = cur_frame, m->seen_ns = frame_ns; return m; }
+    if (!m->key && n_meshes + n_tomb >= MESH_MAX) return NULL;
     // its indices, rebased
     uint64_t ifirst = pidx_cur;
     bool ihole = hole_take(1, count, &ifirst);
@@ -1204,14 +1453,14 @@ static Mesh *mesh_get(uint64_t geo, uint64_t iaddr, uint32_t itype, uint32_t cou
             const uint32_t *s = (const uint32_t *)(uintptr_t)iaddr;
             for (uint32_t i = 0; i < count1; i++) { uint32_t x = s[i]; dst[i] = x; if (x < lo) lo = x; if (x > hi) hi = x; }
         }
-        if (hi - lo >= (1u << 21)) { if (ihole) hole_add(1, ifirst, count); return NULL; }  // (a restart index or garbage)
+        if (hi - lo >= (1u << 21)) { mesh_bad = true; if (ihole) hole_add(1, ifirst, count); return NULL; }  // (a restart index or garbage)
         for (uint32_t i = 0; i < count1; i++) dst[i] -= lo;
     } else {
         lo = first, hi = first + count1 - 1;
         for (uint32_t i = 0; i < count1; i++) dst[i] = i;
     }
     uint32_t stride = hi - lo + 1;
-    if ((uint64_t)stride * inst >= (1u << 21)) { if (ihole) hole_add(1, ifirst, count); return NULL; }
+    if ((uint64_t)stride * inst >= (1u << 21)) { mesh_bad = true; if (ihole) hole_add(1, ifirst, count); return NULL; }
     for (uint32_t k = 1; k < inst; k++)
         for (uint32_t i = 0; i < count1; i++) dst[k * count1 + i] = dst[i] + k * stride;
     hi = lo + stride * inst - 1;
@@ -1230,15 +1479,13 @@ static Mesh *mesh_get(uint64_t geo, uint64_t iaddr, uint32_t itype, uint32_t cou
     fn.sizes(g_vk.dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &bi, &ntris, &bs);
     uint64_t room = (bs.accelerationStructureSize + 255) & ~255ull, at = as_cur;
     bool ahole = hole_take(0, room, &at);
-    if (!ahole && at + room > AS_ARENA) { if (ihole) hole_add(1, ifirst, count); return NULL; }
+    if (!ahole && at + room > as_arena.size) { as_grow = true; if (ihole) hole_add(1, ifirst, count); return NULL; }
     if (m->key) {  // (another mesh where this one was: the old one's room is free once this frame's work is recorded)
-        if (m->as) dead_add(m->as);
-        hole_add(0, m->as_off, m->as_room);
-        hole_add(1, m->ifirst, m->count);
+        dead_add(m);  // (its room too, once the GPU is past it: not to the next new mesh of this frame)
         as_used -= m->as_room;
     } else n_meshes++;
     *m = (Mesh){.key = key, .as_size = bs.accelerationStructureSize, .build_scratch = bs.buildScratchSize,
-                .update_scratch = bs.updateScratchSize, .ihash = ih, .seen = cur_frame, .as_off = at, .as_room = room,
+                .update_scratch = bs.updateScratchSize, .ihash = ih, .seen = cur_frame, .seen_ns = frame_ns, .as_off = at, .as_room = room,
                 .ifirst = (uint32_t)ifirst, .count = count, .lo = lo, .nverts = hi - lo + 1, .stride = stride, .opaque = opaque};
     as_used += room;
     if (cc_on > 0) {  // (its cells of the colour cache held another mesh's colours; next to the last range: one range)
@@ -1369,7 +1616,7 @@ static bool capture_(uint64_t frame, uint64_t geo, const float *cam, uint64_t ia
     int32_t off = TRASH;
     memcpy(&pc[16], &off, 4);
     init();
-    if (frame != cur_frame) new_frame(frame);
+    if (frame != cur_frame && !new_frame(frame)) return false;
     // (the frame's structure is built. The scene's draws that come after it, the characters and the water, are captured
     //  all the same while the reflections wait to be traced again: rtr_reflect_late adds them to the top level)
     bool after = frame == flushed_frame;
@@ -1389,10 +1636,18 @@ static bool capture_(uint64_t frame, uint64_t geo, const float *cam, uint64_t ia
     Mesh *mesh = NULL;
     if (mode) {
         mesh = mesh_get(geo, iaddr, itype, count, first, inst, opaque);
+        if (!mesh && mesh_bad) return false;  // (letting meshes go would not help it)
         if (!mesh) {
-            static uint64_t last;
-            if (last != frame && !after) { last = frame; meshes_reset(); mesh = mesh_get(geo, iaddr, itype, count, first, inst, opaque); }
-            if (!mesh) { n_full++; return false; }
+            static uint64_t last_room;
+            if (last_room != frame) {  // (meshes not used lately make room first: once a frame, a whole-table pass)
+                last_room = frame;
+                if (meshes_make_room()) mesh = mesh_get(geo, iaddr, itype, count, first, inst, opaque);
+            }
+            // (still no room: the table is made again at the next frame's start, and this frame's later draws wait.
+            //  Made again here, in the middle of the frame, it lost the device in a shrine with the indirect light on,
+            //  #1586)
+            if (!mesh && !after) reset_wanted = true;
+            if (!mesh) { n_full++; if (kind == 2) sh_lost += count / 3 * inst; return false; }
         }
         lo = mesh->lo, hi = mesh->lo + mesh->nverts - 1;
         off = iaddr ? (int32_t)vcur - (int32_t)lo - base_vertex : (int32_t)vcur - (int32_t)first;
@@ -1416,7 +1671,12 @@ static bool capture_(uint64_t frame, uint64_t geo, const float *cam, uint64_t ia
         off = (int32_t)vcur - (int32_t)first;
     }
     uint32_t nverts = hi - lo + 1;
-    if ((uint64_t)vcur + nverts > VCAP - 1) { n_full++; return false; }  // (the last slot: what TRASH clamps to)
+    vwant += nverts;
+    if ((uint64_t)vcur + nverts > vcap - 1) {  // (the last slot: what TRASH clamps to)
+        n_full++;
+        if (kind == 2) sh_lost += (mesh ? mesh->count : count) / 3;
+        return false;
+    }
     if (after && !have_scene) return false;
     if (kind == 1 && cam) {
         if (!have_scene) {
@@ -1468,6 +1728,7 @@ typedef struct {
     bool shot, img_new;
     bool reflect, refl_on, refl_new, prev_new;  // (reflections: refl_on: the image exists; reflect: traced this frame)
     bool defer;  // (not at the flush: traced again after the late draws, as the frame before was)
+    bool late;   // (rtr_reflect_late's pass: its own descriptor sets, rsets_late / gsets_late)
     VkImageView normal, albedo;
     VkSampler lsampler;
     uint32_t *fresh, n_fresh;  // (the colour cache's ranges to clear; cc_all: all of it)
@@ -1523,7 +1784,7 @@ static void refl_body(VkCommandBuffer cb, Job *j, bool fill) {
     }
     if (j->defer) return;
     if (j->reflect) {
-        VkDescriptorSet rs = rsets[j->slot];
+        VkDescriptorSet rs = (j->late ? rsets_late : rsets)[j->slot];
         VkDescriptorImageInfo r_out = {VK_NULL_HANDLE, refl_view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo r_nrm = {j->sampler, j->normal, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo r_prev = {j->lsampler, prev_view, VK_IMAGE_LAYOUT_GENERAL};
@@ -1565,7 +1826,7 @@ static void refl_body(VkCommandBuffer cb, Job *j, bool fill) {
         vkCmdDispatch(cb, (refl_w + 7) / 8, (refl_h + 7) / 8, 1);
         barrier(cb);
         if (gi_pipe && gi) {  // (the indirect light: the reflections' bindings, its own image and history)
-            VkDescriptorSet gs = gsets[j->slot];
+            VkDescriptorSet gs = (j->late ? gsets_late : gsets)[j->slot];
             VkDescriptorImageInfo g_out = {VK_NULL_HANDLE, gi_view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo g_hist = {j->lsampler, gihist_view, VK_IMAGE_LAYOUT_GENERAL};
             VkWriteDescriptorSet gw[10];
@@ -1801,7 +2062,10 @@ static void image_make(VkImage *im, VkDeviceMemory *mem, VkImageView *view, VkFo
     VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = fmt,
                             .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
                             .tiling = VK_IMAGE_TILING_OPTIMAL,
-                            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+                            // (a copy's source too: the reflections, the indirect light and the shadow mask into their
+                            //  histories; without it a driver may keep the image in a form its copies can't read)
+                            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
     VK_CHECK(vkCreateImage(g_vk.dev, &ii, NULL, im));
     VkMemoryRequirements mr;
     vkGetImageMemoryRequirements(g_vk.dev, *im, &mr);
@@ -1825,10 +2089,12 @@ bool rtr_reflect_open(void) { return hist_pending; }
 void rtr_reflect_late(VkCommandBuffer cb, VkImageView depth, VkImageView normal, VkImageView albedo) {
     if (!late_pending) return;
     late_pending = false;
+    if (flushed_frame != cur_frame) return;  // (left by a frame before: this frame's captured meshes wait for their flush)
     Job *j = malloc(sizeof *j);
     *j = late_job;
     j->cb = cb, j->geo = NULL, j->range = NULL, j->infos = NULL, j->pranges = NULL, j->fresh = NULL, j->n_fresh = 0, j->cc_all = false;
     j->refl_new = false;
+    j->late = true;
     if (depth) j->depth = depth;
     if (normal) j->normal = normal;
     if (albedo) j->albedo = albedo;
@@ -1945,7 +2211,7 @@ void rtr_flush(VkCommandBuffer cb, VkImageView depth, VkImageView normal, uint32
     VkAccelerationStructureBuildGeometryInfoKHR *infos = NULL;
     const VkAccelerationStructureBuildRangeInfoKHR **pranges = NULL;
     uint32_t nb = 0, n_built = 0, tris_built = 0, n_wait = 0, ninst = 0;
-    uint64_t scur = 0, sh_tris = 0, sh_wait = 0;  // (the shadow maps' triangles this frame, and those left waiting)
+    uint64_t scur = 0, sh_tris = sh_lost, sh_wait = sh_lost;  // (the shadow maps' triangles this frame, and those left waiting or without room)
     if (mode) {
         // a build (a new mesh, within the frame's budget of triangles and scratch) or a refit for every mesh drawn,
         // each with scratch of its own, and an instance for each that has a structure
@@ -2067,11 +2333,7 @@ void rtr_flush(VkCommandBuffer cb, VkImageView depth, VkImageView normal, uint32
     bool img_made = false;
     if (w != img_w || h != img_h) {
         wait_idle();
-        if (img) {
-            vkDestroyImageView(g_vk.dev, img_view, NULL);
-            vkDestroyImage(g_vk.dev, img, NULL);
-            vkFreeMemory(g_vk.dev, img_mem, NULL);
-        }
+        if (img) image_retire(&img, &img_view, &img_mem);
         VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
                                 .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
                                 .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
@@ -2108,10 +2370,7 @@ void rtr_flush(VkCommandBuffer cb, VkImageView depth, VkImageView normal, uint32
                 VkImageView *vs[3] = {&mask_view, &maskf_view, &maskh_view};
                 VkDeviceMemory *ms[3] = {&mask_mem, &maskf_mem, &maskh_mem};
                 for (int i = 0; i < 3; i++) {
-                    vkDestroyImageView(g_vk.dev, *vs[i], NULL);
-                    vkDestroyImage(g_vk.dev, *ims[i], NULL);
-                    vkFreeMemory(g_vk.dev, *ms[i], NULL);
-                    *ims[i] = VK_NULL_HANDLE, *vs[i] = VK_NULL_HANDLE, *ms[i] = VK_NULL_HANDLE;
+                    image_retire(ims[i], vs[i], ms[i]);
                 }
                 held = 0;
             }
@@ -2196,10 +2455,7 @@ void rtr_flush(VkCommandBuffer cb, VkImageView depth, VkImageView normal, uint32
             VkDeviceMemory *ms[5] = {&refl_mem, &rhist_mem, &radd_mem, &gi_mem, &gihist_mem};
             for (int i = 0; i < 5; i++) {
                 if (!*ims[i]) continue;
-                vkDestroyImageView(g_vk.dev, *vs[i], NULL);
-                vkDestroyImage(g_vk.dev, *ims[i], NULL);
-                vkFreeMemory(g_vk.dev, *ms[i], NULL);
-                *ims[i] = VK_NULL_HANDLE, *vs[i] = VK_NULL_HANDLE, *ms[i] = VK_NULL_HANDLE;
+                image_retire(ims[i], vs[i], ms[i]);
             }
         }
         if (!refl) {

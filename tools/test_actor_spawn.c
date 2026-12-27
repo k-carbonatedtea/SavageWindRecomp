@@ -22,6 +22,9 @@ static void test_set_fpsr(uint64_t value) { host_fpsr = value; }
 #define rt_set_fpsr test_set_fpsr
 #include "../runtime/actor_spawn.c"
 
+uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+void rt_log_capped(void) {}
+
 void actor_inventory_tick(Cpu *cpu) { (void)cpu; }
 bool actor_inventory_busy(void) { return false; }
 static bool pending_event;

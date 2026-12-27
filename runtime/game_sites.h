@@ -7,10 +7,22 @@
 // name (as in tools/game_sites.py) and what is there
 #define GAME_SITES(X)                                                                                                  \
     X(opt_table)               /* the Options screen's option table: u32 count, +8 entries, +0x10 rows, +0x18 order */ \
+    X(opt_store)               /* stores a row of the Options screen in its flag (x0: the row; runtime/game_flags.c) */\
     X(opt_two_redraw)          /* optional all-or-nothing dual-row spike gate */                                      \
     X(opt_two_text)            /* native Options message-to-layout text setter */                                    \
     X(opt_two_help)            /* native row description update */                                                   \
     X(opt_two_pane_calc)       /* verified local transform/dirty-bit contract */                                      \
+    X(equip_set_open) \
+    X(equip_set_layout_equip) \
+    X(equip_set_layout_remove) \
+    X(equip_set_text_equip) \
+    X(equip_set_text_remove) \
+    X(equip_set_choose) \
+    X(equip_set_answer) \
+    X(inventory_preview_owner) \
+    X(inventory_equip_preview) \
+    X(pouch_equip_armor) \
+    X(armor_series) \
     X(screen_mgr)              /* ScreenMgr *: +0x28 screen count, +0x30 screen pointers by id */                      \
     X(beast_focus_axes)                                                                                                \
     X(beast_focus_linear)                                                                                              \
@@ -20,6 +32,7 @@
     X(beast_wrap_yaw)                                                                                                  \
     X(beast_world)                                                                                                     \
     X(opt_screen_rows)         /* field: the Options screen's row count, +8 its rows (1.8.2 +0x3698, 1.9.0 +0x36b0) */ \
+    X(msg_lookup) \
     X(title_options_state)     /* field: the title menu's active button screen (0x6a: Options; 1.8.2 +0x363c) */       \
     X(dialog_answer)           /* the two-button dialog's answer (u32) */                                              \
     X(pause_state)             /* u32: 0 playing, 2 in the pause menu or the map */                                    \
@@ -38,12 +51,15 @@
     X(inst_params_init)        /* their setup (the object +0x10) */                                                       \
     X(inst_params_add)         /* a raw parameter: (params + 0x10, value, name, size, type) */                            \
     X(inst_params_add_string)  /* a string parameter: (params + 0x10, value, name), both sead::SafeString */             \
+    X(byml_get_string)         /* al::ByamlIter::tryGetStringByKey (draw_distance.c: Potato keeps enemies) */         \
+    X(byml_sstr_vt)            /* sead::SafeString's class (its vtable is 0x10 in) */                                   \
     X(silent_link)             /* the noise setter: (object, channel, value) (runtime/assists.c) */                \
     X(hero_soul_wind)          /* Revali's Gale: the game's "can this be used" check (assists.c rt_hero_soul) */        \
     X(hero_soul_electric)      /* Urbosa's Fury: likewise */                                                             \
     X(hero_soul_fire)          /* Daruk's Protection: likewise */                                                        \
     X(hero_soul_water)         /* Mipha's Grace: likewise */                                                             \
     X(world_mgr)               /* ksys::world::Manager * (test tools, weather.c)*/                                                \
+    X(weather_forecast_rotate) /* WeatherJob's daily forecast rotation (weather.c) */                                  \
     X(place_count_read)        /* the map marker update's count read (Cheats > Map, patches.py) */                        \
     X(place_travel)            /* the marker's travel bit (Cheats > Map, patches.py) */                                     \
     X(place_icon)              /* the tower marker's colour decision (Cheats > Map, patches.py) */                          \
@@ -64,6 +80,32 @@
     X(combat_lightning_name) \
     X(notice_hud_enqueue)     /* Pa_Information_00: (component, message type, SafeString parameter) */ \
     X(notice_hud_text)        /* marked request's native top-center message lookup call */ \
+    X(korok_radar_begin) \
+    X(korok_panel_focus) \
+    X(korok_panel_select) \
+    X(korok_panel_set_text) \
+    X(korok_panel_messages) \
+    X(korok_slate_state) \
+    X(korok_radar_update) \
+    X(korok_search) \
+    X(korok_search_npc) \
+    X(korok_search_linked) \
+    X(native_history_tick) \
+    X(native_history_focus) \
+    X(native_history_mode) \
+    X(native_history_open) \
+    X(native_history_pick) \
+    X(native_history_button) \
+    X(pc_cursor_activate) \
+    X(native_history_accept) \
+    X(history_pause_poll) \
+    X(history_title_update) \
+    X(history_slot_info) \
+    X(history_save_manager) \
+    X(history_dialog_row) \
+    X(history_dialog_slot) \
+    X(history_dialog_done) \
+    X(history_dialog_confirmed) \
     X(ui_control_layer)       /* a UI screen's input layer (runtime/menu_wrap.c) */ \
     X(pouch_lock)             /* native recursive inventory mutex */ \
     X(pouch_unlock)           \
@@ -73,6 +115,10 @@
     X(pouch_save_records)     /* native inventory GameData update: (manager, manager + 0x68) */ \
     X(pouch_rebuild_pages)    /* rebuild inventory page tables after a record change */ \
     X(pouch_rebuild_heads)    /* rebuild per-type page heads after rebuilding pages */ \
+    X(stamp_icon)             /* a marker gets an icon of the map screen, or none (marker, icon) */ \
+    X(stamp_add)              /* a marker of the save goes on the map (map, icon, position) */ \
+    X(autosave_request)       /* the save manager's autosave request (manager, 0, 1) */ \
+    X(save_mgr)               /* the global holding the save manager */ \
     X(pouch_page_count)       /* entries on an inventory page */ \
     X(pouch_page_item)        /* PouchItem * at a page and slot */ \
     X(pouch_item_type)        /* equipment category from an actor name */ \
@@ -129,6 +175,7 @@
     X(replace_pouch_manager_slot) \
     X(replace_safe_string_vtable_slot) \
     X(replace_string_assign) \
+    X(replace_target_gate) \
     X(replace_toast_start) \
     X(replace_toast_vtable) \
     X(replace_weapon_modifier)

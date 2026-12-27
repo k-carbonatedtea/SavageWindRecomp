@@ -10,7 +10,10 @@
 #include <unistd.h>
 #endif
 
+#include "gamebuild.h"
 #include "gamelib.h"
+#include "game_file_check.h"
+#include "game_sites.h"
 #include "achievements.h"
 #include "paths.h"
 #include "post_update.h"
@@ -24,6 +27,7 @@
 #include "romfs_image.h"
 #include "services/save_convert.h"
 #include "services/save_profiles.h"
+#include "codemods.h"
 #include "mods.h"
 #include "settings.h"
 #include "hle.h"
@@ -69,8 +73,12 @@ static void module_fini(Cpu *c, Module *m) {  // DT_FINI, else the fini_array ba
 // reverse of load order, subsdk9..0 then main. x4 undoes x3 in load order: main, then subsdk0..9.
 static void rtld_init_sdk(Cpu *c) { module_init(c, loader_module("sdk")); }
 static void rtld_init_main(Cpu *c) {
-    for (int i = g_nmodules - 1; i >= 0; i--)
-        if (strcmp(g_modules[i].name, "sdk")) module_init(c, &g_modules[i]);
+    for (int i = g_nmodules - 1; i >= 0; i--) {
+        if (i == (int)*gamelib_tables()->nmodules - 1) codemods_started();  // (the mods' modules come after the game's)
+        if (!strcmp(g_modules[i].name, "sdk")) continue;
+        module_init(c, &g_modules[i]);
+        codemods_sync();
+    }
     extern void rt_title_menu_prepare(void);  // runtime/ui/game_options.mm: tables the constructors filled
     rt_title_menu_prepare();
 }
@@ -169,6 +177,8 @@ static void teardown(void) {
     LOG("[reboot] game torn down in %llums (%d reset hooks)\n", (unsigned long long)((plat_now_ns() - t0) / 1000000), n);
 }
 
+RT_ON_RESET(crash_files_reset) { gfc_recent_init(NULL); }
+
 static void boot(const char *root) {
     char exefs[1024], romfs[1024], npdm_path[1024];
     snprintf(exefs, sizeof exefs, "%s/exefs", root);
@@ -180,6 +190,9 @@ static void boot(const char *root) {
 
     char why[512];
     if (!gamelib_load(root, why, sizeof why)) FATAL("%s\n", why);
+    const char *check_files = getenv("SAVAGEWIND_CRASH_FILE_CHECK");
+    gfc_recent_init(check_files && !strcmp(check_files, "1") ? g_game_version : NULL);
+    codemods_load(exefs, reboot_idle);
     loader_load(exefs);
     { extern void fs_title_version_patch(void); fs_title_version_patch(); }  // (runtime/services/fs.c)
     { extern void settings_load(void); settings_load(); }
@@ -370,8 +383,23 @@ static int dump_romfs(const char *root, const char *out_path) {
 enum { LAUNCHER_SETUP, LAUNCHER_CONFIG, LAUNCHER_NONE, LAUNCHER_SHADERS };  // (SHADERS: precompile them, then play)
 void launcher_run(const char *root, int mode);
 bool launcher_game_ready(const char *root);
-int launcher_prepare(const char *root, const char *src);  // --prepare --game <folder>: the setup, without a window
+int launcher_prepare(const char *root, const char *src, const char *to);  // --prepare --game <folder>: the setup, without a window
+static void build_code_progress(double fraction, const char *step) {  // (--build-game-code)
+    static int last = -1;
+    int pc = (int)(fraction * 100);
+    if (pc != last) fprintf(stderr, "[gamebuild] %3d%% %s\n", last = pc, step ? step : "");
+}
 bool launcher_config_key_held(void);  // (macOS: Option held while the app opens)
+// The start's steps before a window, in the log (#1281: a start that stayed without a window logged nothing after the
+// settings): the step it is in, and how long the one before took.
+static void start_step(const char *what) {
+    static uint64_t t;
+    uint64_t now = plat_now_ns();
+    if (t) LOG("[start] %s (the step before: %llu ms)\n", what, (unsigned long long)((now - t) / 1000000));
+    else LOG("[start] %s\n", what);
+    t = now;
+}
+
 int main(int argc, char **argv) {
     // SW Update asks this of a version it has just installed: getting here means every DLL loaded
     for (int i = 1; i < argc; i++)
@@ -403,18 +431,25 @@ int main(int argc, char **argv) {
     // every log starts with which Savage Wind made it: the version and the source it was built from (Makefile SW_SOURCE)
     extern const char *rt_version(void);  // (runtime/ui/launcher.mm)
     fprintf(stderr, "[savagewind] Savage Wind %s (%s)\n", rt_version(), SW_SOURCE);
+#ifdef _WIN32
+    // A crash's report from the start, not from the game's: setup and the start screen crashed in drivers (Intel's,
+    // #1502) with nothing in the log to say where (kernel.c installs it again, a no-op)
+    extern void crash_handler_install(void);
+    crash_handler_install();
+#endif
     if (cli_applies_launch_options(cmd)) launch_flags_boot(argc, argv);  // the saved launch options (runtime/launch_flags.h): in the environment before anything reads it
     // -dev (or --dev; a Steam launch option too): the console's developer commands and cheats, as SAVAGEWIND_DEV=1
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "-dev") || !strcmp(argv[i], "--dev")) setenv("SAVAGEWIND_DEV", "1", 1);
     control_init();
-    const char *root = "extracted";  // (in the data root)
+    const char *root = NULL;  // the game files' folder given as an argument, else the one set up (rt_game_dir)
     bool skip_launcher = getenv("SAVAGEWIND_NO_LAUNCHER") || getenv("SAVAGEWIND_INPUT");  // tests boot straight in
     bool config = false, game_first = false;
     static char arg_root[1024];
     const char *dump = NULL, *seed_out = NULL, *game_src = NULL;
-    bool scan = false, precompile = false, precompile_if_needed = false, add_steam = false, prepare = false;
+    bool scan = false, precompile = false, precompile_if_needed = false, add_steam = false, prepare = false, build_code = false;
     static char cmd_src[1024];  // (setup's folder: made absolute now, rt_paths_init changes the working directory)
+    static char place[1024];  // (--to: the place for the game files; absolute too)
     const char *profile = NULL;
     bool json = false, yes = false;
     // (--game takes a folder only with --prepare: a plain --game stays the Steam entry below)
@@ -424,6 +459,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--yes")) yes = true;
         else if (!strcmp(argv[i], "--verbose")) {}
         else if (!strcmp(argv[i], "--profile") && i + 1 < argc) profile = argv[++i];
+        else if (!strcmp(argv[i], "--to") && i + 1 < argc && (prepare || (cmd && !strcmp(cmd, "setup")))) {
+            if (!realpath(argv[++i], place)) { fprintf(cli_out, "savagewind: --to %s: no such folder\n", argv[i]); return 2; }
+        }
         else if (cmd && !strcmp(cmd, "setup") && argv[i][0] != '-' && !cmd_src[0]) {
             if (!realpath(argv[i], cmd_src)) { fprintf(cli_out, "savagewind setup: %s doesn't exist\n", argv[i]); return 2; }
         }
@@ -438,6 +476,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--scan-shaders")) scan = true;
         else if (!strcmp(argv[i], "--add-to-steam")) add_steam = true;
         else if (!strcmp(argv[i], "--precompile-shaders")) precompile = true;
+        else if (!strcmp(argv[i], "--build-game-code")) build_code = true;
         else if (!strcmp(argv[i], "--precompile-shaders-if-needed")) precompile = precompile_if_needed = true;
         else if (!strcmp(argv[i], "--export-pipeline-seed") && i + 1 < argc) seed_out = argv[++i];
         else if (argv[i][0] != '-' && !realpath(argv[i], arg_root)) root = argv[i];  // (relative to where we started)
@@ -455,6 +494,15 @@ int main(int argc, char **argv) {
     rt_paths_init();  // the data root becomes the working directory (runtime/paths.h)
     // (after it: savagewind.ini is in the data root; before it the file wasn't found where that isn't where we started)
     settings_load();
+    if (!g_settings.game_files_dir[0]) {
+        char place[sizeof g_settings.game_files_dir];
+        if (rt_game_links_place(place, sizeof place)) snprintf(g_settings.game_files_dir, sizeof g_settings.game_files_dir, "%s", place);
+    }
+    if (g_settings.game_files_dir[0])
+        LOG("[settings] game files in %s\n", g_settings.game_files_dir);
+    rt_set_game_dir(g_settings.game_files_dir);
+    if (g_settings.game_files_dir[0]) rt_game_links_update();
+    if (!root) root = rt_game_dir();
     if (from_swmm) LOG("[launcher] started by SWMM+: straight into the game%s\n", config ? " (--config: Configuration)" : "");
     // Savage Wind Configuration's Companion apps switch: the read-only companion socket (runtime/control.h)
     if (g_settings.companion_apps) control_companion_start(CONTROL_COMPANION_PORT);
@@ -469,7 +517,7 @@ int main(int argc, char **argv) {
     LOG("[settings] sparse_heap=%s\n", sparse_heap_modes[sparse_heap]);
     if (cmd) {
         if (cli_owns_args(cmd)) return cli_run(cmd, argc - 2, argv + 2);
-        if (!strcmp(cmd, "setup")) return launcher_setup_cli(root, cmd_src[0] ? cmd_src : NULL, json);
+        if (!strcmp(cmd, "setup")) return launcher_setup_cli(root, cmd_src[0] ? cmd_src : NULL, place[0] ? place : NULL, json);
         if (!strcmp(cmd, "status")) return launcher_status_cli(root, json);
         if (!strcmp(cmd, "verify")) return launcher_verify_cli(root, json);
         if (!strcmp(cmd, "delete")) {
@@ -502,12 +550,24 @@ int main(int argc, char **argv) {
         printf("%s\n", msg);
         return ok ? 0 : 1;
     }
+    if (build_code) {
+        // (tests) the game code alone, from <root>/exefs into <root>/swgame.*, with this build's flags (Makefile
+        // GENOPT): what Set up game files does after its copy, without the copy, the shaders or a window. For a data
+        // root of its own (SAVAGEWIND_DATA_ROOT), so another build's library and pieces stay as they are.
+        int cores = plat_cpu_count();
+        GameBuildOpts o = {build_code_progress, cores > 1 ? cores : 1};
+        char why[800] = "";
+        uint64_t t0 = plat_now_ns();
+        bool ok = gamebuild_run(root, &o, why, sizeof why);
+        fprintf(stderr, "[gamebuild] %s in %.0f s%s%s\n", ok ? "built" : "failed", (plat_now_ns() - t0) / 1e9, ok ? "" : ": ", why);
+        return ok ? 0 : 1;
+    }
     if (prepare) {  // a launcher brings the player's own copy: the setup of the start screen, with no window
         if (!game_src) {
             fprintf(stderr, "[prepare] --prepare needs --game <folder with exefs and romfs>\n");
             return 1;
         }
-        return launcher_prepare(root, game_src);
+        return launcher_prepare(root, game_src, place[0] ? place : NULL);
     }
 #ifndef SW_METAL
     if (precompile) return precompile_shaders(root, precompile_if_needed);
@@ -517,13 +577,16 @@ int main(int argc, char **argv) {
     (void)precompile_if_needed;
     (void)seed_out;
 #endif
+    start_step("achievements");
     ach_start();  // achievements: watches the save folder (runtime/achievements.h)
     // A plain start goes straight into the game once the game files are set up and the game code built from them
     // matches this build; the start screen only when there is something to set up, or when asked for.
+    start_step("checking the game files");
     int mode = config ? LAUNCHER_CONFIG : skip_launcher || launcher_game_ready(root) ? LAUNCHER_NONE : LAUNCHER_SETUP;
     // A release (runtime/post_update.h): the first start of a new version finishes setting it up first (the shader caches
     // go now, before Vulkan opens them), and a plain start opens Savage Wind Configuration, where updates are offered.
     if (!skip_launcher && !getenv("SAVAGEWIND_HIDDEN")) {
+        start_step("the update check of this version");
         bool new_version = post_update_pending(rt_version());
         if (new_version) post_update_reset_shaders(rt_version());
         else post_update_tidy(rt_version());
@@ -539,6 +602,7 @@ int main(int argc, char **argv) {
     if (mode == LAUNCHER_NONE && !skip_launcher && !getenv("SAVAGEWIND_HIDDEN") && g_settings.precompile_shaders &&
         shader_precompile_available()) {
         extern void ui_window_init_hidden(void);
+        start_step("the shader precompile check");
         ui_window_init_hidden();  // (the status needs the device: the GPU and driver the libraries were made for)
         int pst = shader_precompile_status(NULL, NULL, 0);
         if (pst != 1) {
@@ -561,10 +625,20 @@ int main(int argc, char **argv) {
         ui_window_init_hidden();
     }
 #endif
+    start_step(mode == LAUNCHER_NONE ? "the game" : "Savage Wind Configuration");
     for (;;) {
         if (mode != LAUNCHER_NONE) {
             launcher_run(root, mode);
             launch_flags_play(root);  // changed launch options: restart straight into the game with them
+#ifndef SW_METAL
+            // Ray tracing changed on the start screen: its window made the device, with the rows as they were then,
+            // so the game would run without the change until the next start (#1363). Started again, it has them.
+            extern bool rtr_restart_needed(void);
+            if (rtr_restart_needed()) {
+                settings_save();
+                launch_play_restart(root, "ray tracing changed");
+            }
+#endif
         }
         // The game holds the lock on its save folder while it runs, so the Saves tab of another Savage Wind refuses to
         // swap or copy saves under it. Not getting it (somebody else has it, or no lock file can be made) never stops
@@ -575,6 +649,7 @@ int main(int argc, char **argv) {
         { extern void save_backup_at_start(void); save_backup_at_start(); }
         if (sc_lock_take(sp_session_save_dir(), &save_lock) == SC_LOCK_BUSY)
             fprintf(stderr, "[saves] another Savage Wind is running with this save folder; saving from both can overwrite saves\n");
+        { extern void fs_manual_history_start(bool); fs_manual_history_start(save_lock != NULL); }
 #ifndef SW_METAL
         // the start screen's picture, moving, until the game's title screen is up (vulkan/device.c; a window made
         // already: Windows, or back from the start screen)

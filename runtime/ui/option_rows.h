@@ -8,8 +8,19 @@
 //   opt_end();
 #pragma once
 
-void opt_begin(const char *id, float scale);
+// footer: room is kept under the rows' card for a bar of buttons (opt_footer), which stays in sight while the rows scroll
+void opt_begin(const char *id, float scale, bool footer = false);
+// Use the containing page's scroll area and show row descriptions in tooltips.
+void opt_begin_inline(const char *id, float scale);
+void opt_end_inline(void);
+// A section header; after opt_fold_sections one that folds: its rows (up to the next section or opt_end) are skipped
+// while it is folded
 void opt_section(const char *title);
+// (right after opt_begin) this page's sections fold and unfold, the first one open to begin with
+// first_open: the page's first section starts open (else every section starts folded)
+void opt_fold_sections(bool first_open = true);
+// the rows being drawn are in a folded section (a caller's own widgets between rows skip themselves)
+bool opt_section_collapsed(void);
 bool opt_toggle(const char *label, bool *v, bool def, const char *desc);
 // item toggle: label as written (upper = false), optional value_override (else On/Off), highlighted while *v is true
 bool opt_toggle_item(const char *label, bool *v, const char *value_override, const char *desc);
@@ -54,6 +65,17 @@ bool opt_text_editing(const char *label);
 void opt_disable_next(void);
 // rows after this sit one step in (+1) or back out (-1): options that belong to the row above
 void opt_indent(int step);
+// Buttons, for the actions a page is for (a row looks like a setting, and those were missed): primary (filled with the
+// accent: the next step), danger (red outline: can't be undone) or secondary (dark, bordered). value, when not empty,
+// follows the label (e.g. "Working..."); desc shows on the right as a row's; opt_disable_next greys the next one.
+// True when activated. (The same values as ui_theme.h's UI_BTN_*.)
+enum { OPT_BUTTON_SECONDARY, OPT_BUTTON_PRIMARY, OPT_BUTTON_DANGER };
+// a button among the rows, as wide as a row
+bool opt_action_button(const char *label, const char *value, const char *desc, int kind);
+// The page's main actions (opt_begin with footer): ends the rows' card and starts the bar under it, n buttons side by
+// side in the order drawn. Without a footer the buttons go among the rows.
+void opt_footer(int n);
+bool opt_footer_button(const char *label, const char *value, const char *desc, int kind);
 void opt_end(void);
 // A picture shown above the description while the row just drawn is hovered / selected (the Saves tab's save
 // pictures). Call it right after the row, every frame it is drawn; tex is the backend's ImTextureID.
@@ -61,6 +83,22 @@ void opt_desc_image(unsigned long long tex, int w, int h);
 // An RGBA8 picture as the backend's ImTextureID (runtime/ui/saves_tab.mm), and giving it back
 unsigned long long ui_texture_rgba(const unsigned char *px, int w, int h);
 void ui_texture_free(unsigned long long tex);
+// The Search page (runtime/ui/menu.mm tab_search). Between opt_collect(list) and opt_collect(NULL) the rows are not
+// drawn: each one is added to the list. opt_collecting: a page's own widgets between rows skip themselves
+#include <string>
+#include <vector>
+struct OptFound { std::string label, desc, section; int page = 0; };  // (English, as the rows give them)
+void opt_collect(std::vector<OptFound> *into);
+bool opt_collecting(void);
+// the same for rows and headers drawn without these functions; opt_collect_hint: the text under the last row
+bool opt_collect_row(const char *label, const char *desc);  // true: collecting (don't draw it)
+bool opt_collect_section(const char *title);
+void opt_collect_hint(const char *text);
+// The row of that name, in that section, takes the cursor and scrolls into view when its page draws it, its section
+// unfolded. opt_goto_hit: for a row drawn without these functions (true: it is the one); opt_goto_tick: once a frame
+void opt_goto(const char *label, const char *section);
+bool opt_goto_hit(const char *label);
+void opt_goto_tick(void);
 // the next page's first row takes the controller's cursor (Down on the tab bar: ImGui's own pick across the nested
 // panes was unreliable - some tabs went to a row further down, some nowhere). Cleared by the next opt_begin / call.
 void opt_focus_first(bool on);

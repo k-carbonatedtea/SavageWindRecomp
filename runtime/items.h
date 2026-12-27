@@ -56,6 +56,7 @@ unsigned items_request_seq(int i, int count);  // the same, returning the reques
 const GameItem *items_by_actor(const char *actor);
 // Localized ActorType name, including monsters and other non-inventory actors. NULL if it has no name.
 const char *items_actor_name(const char *actor);
+int items_base_durability(const char *actor);
 unsigned items_request_actor(const char *actor, int count);
 // One of that actor's item in a treasure chest put in front of Link, on the game thread's next frame in play (place: 0
 // ahead, 1 and 2 to its sides, for several at once); its result's `added` is 1 once the chest was made. 0: the queue

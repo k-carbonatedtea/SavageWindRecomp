@@ -103,6 +103,7 @@ static int g_nstack;
 // asks again later, rather than leaving the list (Cheats > Add items, give) empty for the whole run
 static pthread_mutex_t g_list_mu = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool g_list_done;
+static int master_sword_life;
 
 static int str_cmp(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
@@ -181,13 +182,41 @@ static bool list_read(void) {
              arrow = tag("Arrow");
     uint32_t na = byml_count(&b, actors);
     g_items = calloc(na ? na : 1, sizeof *g_items);
+    // Plants, mushrooms, fruit and fish as they are in the world (Item_Plant_I, Animal_Fish_L) have no name of their
+    // own: picked up they are the pouch's item of their group (Item_PlantGet_I, Item_FishGet_L), and the game's item
+    // get is told the world one. Stackable when that one is, for Cheats > Item pickup multiplier (#1278).
+    const char **world = calloc(na ? na : 1, sizeof *world), **group = calloc(na ? na : 1, sizeof *group);
+    int nworld = 0;
+    GameItem *extra = NULL;
+    int nextra = 0, capextra = 0;
     for (uint32_t i = 0; i < na; i++) {
         uint32_t a;
         if (!byml_at(&b, actors, i, &t, &a, NULL)) break;
         if (t != BYML_DICT) continue;
         const char *actor = byml_get_str(&b, a, "name"), *profile = byml_get_str(&b, a, "profile");
-        if (!actor || !profile || !has_tag(&b, a, can_get) || has_tag(&b, a, important) || has_tag(&b, a, cooked) ||
-            has_tag(&b, a, rupee))
+        // The Master Sword is absent from the give list. Read its life without making it grantable.
+        if (actor && !strcmp(actor, "Weapon_Sword_070"))
+            master_sword_life = byml_get_int(&b, a, "generalLife", 0);
+        if (!actor || !profile || !has_tag(&b, a, can_get)) continue;
+        // Horse gear is tagged Important (left out of Cheats > Add items), so keep it in g_all only for items_by_actor.
+        if (!strcmp(profile, "HorseReins") || !strcmp(profile, "HorseSaddle")) {
+            const char *name = msg_name(actor);
+            if (name) {
+                if (nextra == capextra) {
+                    int cap = capextra ? capextra * 2 : 16;
+                    GameItem *p = realloc(extra, sizeof *p * (size_t)cap);
+                    if (p) extra = p, capextra = cap;
+                }
+                if (nextra < capextra) {
+                    extra[nextra++] = (GameItem){
+                        .actor = copy(actor, strlen(actor)), .name = name, .cat = ITEMCAT_ARMOR, .value = 1,
+                    };
+                    ui_register_glyphs(name);
+                }
+            }
+            continue;
+        }
+        if (has_tag(&b, a, important) || has_tag(&b, a, cooked) || has_tag(&b, a, rupee))
             continue;
         // The One-Hit Obliterator belongs to one quest: outside it, Link can't put it away and it drains his hearts (#652)
         if (!strcmp(actor, "Weapon_Sword_502")) continue;
@@ -197,7 +226,11 @@ static bool list_read(void) {
         if (cat < 0 || (cat == ITEMCAT_ARROW && !has_tag(&b, a, arrow))) continue;
         if (cat == ITEMCAT_MATERIAL && !strncmp(actor, "Obj_", 4) && strstr(actor, "Arrow")) cat = ITEMCAT_ARROW;  // (bundles: Obj_AncientArrow_C_01)
         const char *name = msg_name(actor);
-        if (!name) continue;
+        if (!name) {
+            const char *g = cat == ITEMCAT_MATERIAL ? byml_get_str(&b, a, "systemSameGroupActorName") : NULL;
+            if (g && *g && strcmp(g, actor) && world && group) world[nworld] = actor, group[nworld++] = g;
+            continue;
+        }
         GameItem *it = &g_items[g_nitems++];
         it->actor = copy(actor, strlen(actor)), it->name = name, it->cat = cat;
         char py[256];  // (the MSBT reader stops a name at 160 bytes: the readings always fit)
@@ -212,17 +245,26 @@ static bool list_read(void) {
         it->price = byml_get_int(&b, a, "itemSellingPrice", 0);
         effects(byml_get_str(&b, a, cat == ITEMCAT_ARMOR ? "armorEffectEffectType" : "cureItemEffectType"), it->effect);
     }
-    g_stack_actors = calloc((size_t)(g_nitems ? g_nitems : 1), sizeof *g_stack_actors);
+    g_stack_actors = calloc((size_t)(g_nitems + nworld + 1), sizeof *g_stack_actors);
     if (g_stack_actors) {
         for (int i = 0; i < g_nitems; i++)
             if (g_items[i].stack) g_stack_actors[g_nstack++] = g_items[i].actor;
         qsort(g_stack_actors, (size_t)g_nstack, sizeof *g_stack_actors, str_cmp);
+        int nitems = g_nstack, added = 0;
+        for (int i = 0; i < nworld; i++)
+            if (bsearch(&group[i], g_stack_actors, (size_t)nitems, sizeof *g_stack_actors, str_cmp))
+                g_stack_actors[g_nstack++] = copy(world[i], strlen(world[i])), added++;
+        if (added) qsort(g_stack_actors, (size_t)g_nstack, sizeof *g_stack_actors, str_cmp);
+        LOG("[items] %d world plants, fish and the like stack as their pouch item\n", added);
     }
-    if ((g_all = malloc(sizeof *g_all * (size_t)(g_nitems ? g_nitems : 1)))) {
+    free(world), free(group);
+    if ((g_all = malloc(sizeof *g_all * (size_t)(g_nitems + nextra ? g_nitems + nextra : 1)))) {
         memcpy(g_all, g_items, sizeof *g_all * (size_t)g_nitems);
-        g_nall = g_nitems;
+        if (nextra) memcpy(g_all + g_nitems, extra, sizeof *g_all * (size_t)nextra);
+        g_nall = g_nitems + nextra;
         qsort(g_all, (size_t)g_nall, sizeof *g_all, actor_cmp);
     }
+    free(extra);
     qsort(g_items, g_nitems, sizeof *g_items, item_cmp);
     int w = 0;  // (one per name and category)
     for (int i = 0; i < g_nitems; i++)
@@ -253,6 +295,12 @@ const GameItem *items_at(int i) { return i >= 0 && i < items_count() ? &g_items[
 const char *items_actor_name(const char *actor) {
     items_count();
     return actor && atomic_load(&g_list_done) && g_nmsgs ? msg_name(actor) : NULL;
+}
+
+int items_base_durability(const char *actor) {
+    if (!strcmp(actor, "Weapon_Sword_070")) return items_count() ? master_sword_life : 0;
+    const GameItem *item = items_by_actor(actor);
+    return item ? item->durability : 0;
 }
 
 const GameItem *items_by_actor(const char *actor) {
@@ -316,6 +364,8 @@ static pthread_mutex_t g_req_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static uint64_t g_chest_last_ns;
 static int g_chest_made;
+static uint64_t g_chest_slots;
+static unsigned g_chest_next_slot;
 static _Atomic uint64_t g_native_get, g_native_mgr, g_native_sstr;
 
 RT_ON_RESET(items_reset) {  // (what was asked for in the last boot isn't for this one)
@@ -327,6 +377,8 @@ RT_ON_RESET(items_reset) {  // (what was asked for in the last boot isn't for th
     pthread_mutex_unlock(&g_req_lock);
     g_chest_last_ns = 0;
     g_chest_made = 0;
+    g_chest_slots = 0;
+    g_chest_next_slot = 0;
     g_native_get = g_native_mgr = g_native_sstr = 0;
 }
 
@@ -459,13 +511,47 @@ uint32_t rt_item_get_scale(uint64_t safe_str, uint32_t value) {
     uint64_t cstr = *(const uint64_t *)(uintptr_t)(safe_str + 8);
     if (!guest_ptr_ok(cstr, 1)) return value;
     const char *actor = (const char *)(uintptr_t)cstr;
-    if (!items_is_stackable(actor)) return value;
+    static int nlog;  // (what the multiplier did with the first pickups: #1278)
+    if (!items_is_stackable(actor)) {
+        if (nlog++ < 20) LOG("[items] %s x%u: not a pouch material, left as it is\n", actor, value);
+        return value;
+    }
     uint64_t scaled = (uint64_t)value * (uint32_t)mult;
+    if (nlog++ < 20) LOG("[items] %s x%u: x%llu (pickup multiplier x%d)\n", actor, value,
+                         (unsigned long long)(scaled > 999 ? 999 : scaled), mult);
     return scaled > 999 ? 999 : (uint32_t)scaled;
 }
 
-// Reward chests keep the amiibo drop's contents and placement, while sharing the
-// native actor builder with direct world requests.
+// The game's "one of this item" (tools/patches.py _pouch_item_get_one: at its entry, x0 the pause menu data, x1 the
+// name as a sead::SafeString *), which caught fairies (and the like) come through instead of the item get the
+// multiplier scales: dropped items picked up were multiplied, caught ones came one at a time (#1278). With Cheats >
+// Item pickup multiplier the extra copies go in first through the item get (get), unscaled; the game then adds its
+// one. Only stackable items, as rt_item_get_scale.
+void rt_item_get_one(Cpu *c, uint64_t get) {
+    int mult = g_settings.item_multiplier;
+    if ((mult != 2 && mult != 4 && mult != 8) || g_in_give) return;
+    uint64_t mgr = c->x[0], sstr = c->x[1];
+    if (!guest_ptr_ok(mgr, 8) || !guest_ptr_ok(sstr, 16)) return;
+    uint64_t cstr = *(const uint64_t *)(uintptr_t)(sstr + 8);
+    if (!guest_ptr_ok(cstr, 1) || !items_is_stackable((const char *)(uintptr_t)cstr)) return;
+    static _Thread_local Cpu keep;
+    memcpy(&keep, c, sizeof keep);
+    c->sp = (c->sp - 0x100) & ~15ull;
+    c->x[0] = mgr, c->x[1] = sstr, c->x[2] = (uint32_t)(mult - 1), c->x[3] = 0;
+    g_in_give = true;
+    guest_call(c, get);
+    g_in_give = false;
+    memcpy(c, &keep, sizeof keep);
+    static int nlog;
+    if (nlog++ < 20) LOG("[items] %s caught: %d more (pickup multiplier x%d)\n", (const char *)(uintptr_t)cstr, mult - 1, mult);
+}
+
+// A treasure chest with req's item in it, in front of Link: the amiibo drop's own (iron with gold), or with the
+// downloadable content set up, its EX chest (purple and gold). Made by the actor creation the amiibo drop makes its
+// chest with (tools/game_sites.py actor_create), its instance parameters
+// @P (where), @R (turned, in radians: its front to Link) and DropActor (what is in it). The game thread, from
+// rt_item_tick (its CPU state is put back after). Opening it is the game's own: with no room in the pouch the game
+// offers to drop something or leaves the item by the chest. false: no Link, or the creator didn't take the request.
 #define REWARD_CHEST "TBox_Field_Iron"
 #define REWARD_CHEST_DLC "TBox_Field_Iron_NoReaction_Aoc"
 static bool spawn_chest(Cpu *c, const Request *req, uint64_t sstr_vt) {
@@ -474,22 +560,81 @@ static bool spawn_chest(Cpu *c, const Request *req, uint64_t sstr_vt) {
     float link[3];
     memcpy(link, (const void *)(uintptr_t)(pinfo + 0x88), sizeof link);
     if (link[0] == 0 && link[1] == 0 && link[2] == 0) return false;
+    // Between Link and the camera, side by side: the camera keeps that ground in view and clear of walls, so the
+    // chest stands where the player sees it (ahead of Link it could land in whatever Link faced, a wall or a stone).
+    // Without the camera's eye: ahead of Link, as before.
+    extern bool control_camera_eye(double eye[3], double *yaw, double *pitch);
     extern bool control_camera_angles(double *yaw, double *pitch);
-    double yaw_deg = 0, pitch = 0;
-    control_camera_angles(&yaw_deg, &pitch);
+    double eye[3] = {0}, yaw_deg = 0, pitch = 0;
+    bool have_eye = control_camera_eye(eye, &yaw_deg, &pitch);
+    if (!have_eye) control_camera_angles(&yaw_deg, &pitch);
     double yaw = yaw_deg * 3.14159265358979 / 180, fx = sin(yaw), fz = cos(yaw);
+    double reach = 3.0;  // (how far from Link the first chest goes)
+    if (have_eye) {
+        double ex = eye[0] - link[0], ez = eye[2] - link[2], d = sqrt(ex * ex + ez * ez);
+        if (d > 0.5) {
+            fx = -ex / d, fz = -ez / d;  // (fx, fz still point from the camera to Link: the chest goes back along them)
+            reach = d * 0.6 < 1.6 ? 1.6 : d * 0.6 > 2.6 ? 2.6 : d * 0.6;
+        }
+    }
+    // (the chests made close together: the first, the next two to its sides, then a row further on)
     uint64_t now_ns = plat_now_ns();
     if (now_ns - g_chest_last_ns > 10000000000ull) g_chest_made = 0;
     g_chest_last_ns = now_ns;
     int k = g_chest_made++;
-    double side = k % 3 == 1 ? 1.8 : k % 3 == 2 ? -1.8 : 0, ahead = 3.0 + 2.2 * (k / 3);
-    float pos[3] = {(float)(link[0] + fx * ahead + fz * side), link[1] + 0.2f, (float)(link[2] + fz * ahead - fx * side)};
+    double side = k % 3 == 1 ? 1.8 : k % 3 == 2 ? -1.8 : 0, ahead = (have_eye ? -1 : 1) * (reach + 2.2 * (k / 3));
+    // (a little above the ground: the chest settles onto it)
+    float pos[3] = {(float)(link[0] + fx * ahead + fz * side), link[1] + 0.5f, (float)(link[2] + fz * ahead - fx * side)};
     float rot[3] = {0, (float)(yaw + 3.14159265358979), 0};
-    const char *chest = getenv("SAVAGEWIND_REWARD_CHEST");
+
+    // The request's parameters and the chest's name live in guest memory of their own, a ring of slots: the game
+    // makes the chest later, from what the request points at, and on the guest stack they were overwritten by then,
+    // so the chest never appeared (#1336). The calls themselves run on the guest stack below sp.
+    enum { SLOTS = 32, SLOT_SIZE = 0x700 };
+    if (!g_chest_slots) g_chest_slots = (uint64_t)(uintptr_t)hle_alloc(SLOTS * SLOT_SIZE);
+    if (!g_chest_slots) return false;
+    uint64_t buf = g_chest_slots + (uint64_t)(g_chest_next_slot++ % SLOTS) * SLOT_SIZE;
+    uint64_t stack = (c->sp - 0x800) & ~15ull;
+    memset((void *)(uintptr_t)buf, 0, SLOT_SIZE);
+    uint64_t pack = buf, data = buf + 0x400;  // (the parameters' object: 0x10 of its own, then what the setup lays out)
+    // sead::SafeStrings (vtable, text) and their texts, after the parameters
+    struct { uint64_t ss; const char *text; } strs[] = {{0, "@P"}, {0, "@R"}, {0, "DropActor"}, {0, req->actor}};
+    uint64_t at = data;
+    for (size_t k = 0; k < sizeof strs / sizeof *strs; k++) {
+        size_t n = strlen(strs[k].text) + 1;
+        uint64_t text = at + 16;
+        memcpy((void *)(uintptr_t)text, strs[k].text, n);
+        *(uint64_t *)(uintptr_t)at = sstr_vt, *(uint64_t *)(uintptr_t)(at + 8) = text;
+        strs[k].ss = at;
+        at = (text + n + 15) & ~15ull;
+    }
+    uint64_t vpos = at, vrot = at + 16, name = at + 32;
+    memcpy((void *)(uintptr_t)vpos, pos, sizeof pos);
+    memcpy((void *)(uintptr_t)vrot, rot, sizeof rot);
+    const char *chest = getenv("SAVAGEWIND_REWARD_CHEST");  // (testing: another chest actor)
     if (!chest || !*chest || strlen(chest) > 90) chest = fs_aoc_present(1) ? REWARD_CHEST_DLC : REWARD_CHEST;
-    bool made = actor_spawn_native(c, chest, pos, rot, NULL, req->actor, sstr_vt);
-    LOG("[items] %s in a chest at %.1f %.1f %.1f: %s\n", req->actor, pos[0], pos[1], pos[2], made ? "made" : "refused");
-    return made;
+    memcpy((void *)(uintptr_t)name, chest, strlen(chest) + 1);
+
+    *(uint64_t *)(uintptr_t)pack = g_site.inst_params_vt + 0x10;  // (its vtable: the class's address, 0x10 in)
+    c->sp = stack;
+    c->x[0] = pack + 0x10;
+    guest_call(c, g_site.inst_params_init);
+    c->sp = stack, c->x[0] = pack + 0x10, c->x[1] = vpos, c->x[2] = strs[0].ss, c->x[3] = 12, c->x[4] = 4;
+    guest_call(c, g_site.inst_params_add);
+    c->sp = stack, c->x[0] = pack + 0x10, c->x[1] = vrot, c->x[2] = strs[1].ss, c->x[3] = 12, c->x[4] = 4;
+    guest_call(c, g_site.inst_params_add);
+    c->sp = stack, c->x[0] = pack + 0x10, c->x[1] = strs[3].ss, c->x[2] = strs[2].ss;
+    guest_call(c, g_site.inst_params_add_string);
+    uint64_t creator = *(volatile uint64_t *)(uintptr_t)g_site.actor_creator;
+    uint64_t holder = *(volatile uint64_t *)(uintptr_t)g_site.actor_create_heap;
+    if (!creator || !holder) return false;
+    c->sp = stack;
+    c->x[0] = creator, c->x[1] = name, c->x[2] = *(volatile uint64_t *)(uintptr_t)(holder + 0x28);
+    c->x[3] = 0, c->x[4] = pack, c->x[5] = 0, c->x[6] = 1;
+    guest_call(c, g_site.actor_create);
+    bool ok = c->x[0] & 1;
+    LOG("[items] %s in a chest at %.1f %.1f %.1f: %s\n", req->actor, pos[0], pos[1], pos[2], ok ? "made" : "refused");
+    return ok;
 }
 
 // The game thread, every frame in play (tools/patches.py _item_tick: at a function's entry, so only its arguments are
@@ -498,6 +643,7 @@ static bool spawn_chest(Cpu *c, const Request *req, uint64_t sstr_vt) {
 void rt_item_tick(Cpu *c, uint64_t get, uint64_t mgr, uint64_t sstr_vt) {
     g_native_get = get, g_native_mgr = mgr, g_native_sstr = sstr_vt;
     { extern void rt_hearts_tick(Cpu *c); rt_hearts_tick(c); }
+    { extern void rt_ach_autosave_tick(Cpu *c); rt_ach_autosave_tick(c); }  // (#1275)
     if (g_settings.actor_mgr_port) actor_spawn_tick(c, sstr_vt);
     if (!atomic_load_explicit(&g_pending, memory_order_relaxed)) return;
     Request req[32];
@@ -638,10 +784,19 @@ static void cmd_take(int argc, char **argv, ControlReply *r) {
     control_field_str(r, "queued", "attempt to remove one unequipped copy on the next frame in play");
 }
 
+// chest <actor>: a reward chest with the item in it, where an achievement's would go (testing the placement)
+static void cmd_chest(int argc, char **argv, ControlReply *r) {
+    if (argc != 2) { control_fail(r, "Usage: chest <actor>"); return; }
+    if (!items_by_actor(argv[1])) { control_fail(r, "No item has this actor"); return; }
+    if (!items_request_chest(argv[1], 0)) { control_fail(r, "The game code has no chests, or too many requests wait"); return; }
+    control_field_str(r, "applied", "next frame in play");
+}
+
 void control_items_init(void) {
     static const ControlCmd cmds[] = {
         {"take", "<armor actor or exact name>", "Remove one unequipped piece of armor, in play", cmd_take},
         {"give", "<actor, part of a name or its pinyin> [count]", "Put an item in the pouch, in play (several matches: lists them)", cmd_give},
+        {"chest", "<actor>", "Put an item in a reward chest near Link, in play", cmd_chest},
     };
     control_register(cmds, (int)(sizeof cmds / sizeof *cmds));
 }

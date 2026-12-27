@@ -18,6 +18,9 @@
 #include "../runtime/weather.h"
 #include "../runtime/region_atmosphere.h"
 
+uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+void rt_log_capped(void) {}
+
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond); exit(1); } } while (0)
 static atomic_int submitted;
 static atomic_bool catalog_ready;

@@ -20,6 +20,9 @@ static void test_set_fpsr(uint64_t value) { fpsr = value; }
 #define rt_set_fpsr test_set_fpsr
 #include "../runtime/actor_inventory.c"
 
+uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+void rt_log_capped(void) {}
+
 GameSites g_site;
 const char *g_game_version = "1.9.0";
 static const uint64_t memory = GUEST_LO + 0x6000000;

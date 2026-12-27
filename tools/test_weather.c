@@ -8,6 +8,16 @@
 
 Settings g_settings;
 GameSites g_site;
+uint64_t rt_log_bytes;
+void rt_log_capped(void) { assert(0); }
+static unsigned forecast_options;
+unsigned settings_weather_forecast_options(void) { return forecast_options; }
+unsigned settings_take_weather_refresh(void) {
+    unsigned previous = forecast_options;
+    forecast_options &= ~FORECAST_REFRESH_PENDING;
+    return previous;
+}
+void guest_call(Cpu *c, uint64_t addr) { (void)c; (void)addr; assert(0); }
 const char *const g_weather_keys[WEATHER_COUNT] = {"game", "no_rain", "no_storms", "clear", "cloudy", "rain",
     "heavy_rain", "snow", "heavy_snow", "thunderstorm", "thunder_rain", "sun_shower"};
 void control_register(const ControlCmd *cmds, int count) { (void)cmds; (void)count; }
@@ -53,10 +63,15 @@ int main(void) {
         assert(result.now == (i == 6 ? 1 : i == 7 ? 2 : i));
     }
     assert(weather_apply_now(12, &result) && g_settings.weather == 2);
+    // An immediate weather override and its release must leave the pending forecast change intact.
+    forecast_options = FORECAST_NEVER | FORECAST_REFRESH_PENDING;
+    assert(!weather_apply_now(5, &result) && result.now == 2);
     memory.bytes[0x7d1] = 255;
     assert(!weather_apply_now(0, &result) && result.now == -1);
+    assert(forecast_options == (FORECAST_NEVER | FORECAST_REFRESH_PENDING));
+    assert(rt_weather_forecast(75, 50, 10, 30, 9, 2) == 0);
     logged = 8;
     weather_reset();
-    assert(!logged);
+    assert(!logged && forecast_options == FORECAST_NEVER);
     puts("weather: strict keys, all modes, filters, release, cutscene deferral and no-world refusal passed");
 }

@@ -25,6 +25,7 @@
 #endif
 #ifdef __APPLE__
 #include <mach/mach.h>
+#include <sys/sysctl.h>
 #endif
 
 // sampler.c (the legacy `sample` command): status is a static string; start returns NULL on success, an error otherwise.
@@ -65,7 +66,7 @@ static uint64_t os_page_faults(uint64_t *major) {
 typedef struct { uint64_t end, ns, d[FT_COLS]; } FtRow;
 static FtRow *ft_rows;
 static unsigned ft_n, ft_cap;
-static bool ft_on;
+_Atomic bool g_frametrace_on;
 static uint64_t ft_last[FT_COLS];
 static pthread_t ft_th;  // (the main thread; render and recorder: ft_named)
 static int ft_named[3];
@@ -102,7 +103,8 @@ static void ft_frame(uint64_t now, uint64_t ns) {
 void control_prof_frame(uint64_t frame) {
     uint64_t now = plat_now_ns();
     if (hooked && frame == last_frame) return;
-    if (ft_on && hooked && frame > last_frame && now > last_ns) ft_frame(now, now - last_ns);
+    if (atomic_load_explicit(&g_frametrace_on, memory_order_relaxed) && hooked && frame > last_frame && now > last_ns)
+        ft_frame(now, now - last_ns);
     if (hooked && frame > last_frame && now > last_ns) {
         frames[head].end = now;
         frames[head].ns = now - last_ns;
@@ -278,6 +280,16 @@ static void cmd_gpuprof(int argc, char **argv, ControlReply *r) {
     control_field_str(r, "status", "requested: GPU time per pass of the next frame, as [gpuprof] lines in the log");
     control_field_int(r, "presents", (int64_t)renderer_present_count());
 }
+// dumpframe: the F9 frame dump (every pass of the next frame as build/pass_<frame>_NNN.png), asked for from a script
+static void cmd_dumpframe(int argc, char **argv, ControlReply *r) {
+    (void)argv;
+    if (argc != 1) { control_fail(r, "Usage: dumpframe"); return; }
+    extern volatile int g_debug_frame_request;
+    extern uint64_t renderer_present_count(void);
+    g_debug_frame_request = 1;
+    control_field_str(r, "status", "requested: every pass of the next frame as build/pass_<frame>_NNN.png");
+    control_field_int(r, "presents", (int64_t)renderer_present_count());
+}
 // skipfs <hash>[,<hash>...] | off: the fragment shaders the renderer skips (as SAVAGEWIND_SKIP_FSHASH), from the next
 // command list on; for telling which draws make an effect without a restart
 char g_skip_fs_live[256];
@@ -321,33 +333,34 @@ static void cmd_frametrace(int argc, char **argv, ControlReply *r) {
         if (ns > ns0 + 100000000) ft_tsc_per_ms = (double)(__rdtsc() - tsc0) / ((double)(ns - ns0) / 1e6);
 #endif
         ft_snapshot(ft_last);
-        ft_on = true;
+        atomic_store_explicit(&g_frametrace_on, true, memory_order_relaxed);
         control_field_str(r, "status", "tracing");
         control_field_int(r, "capacity", ft_cap);
         return;
     }
     if (argc == 2 && !strcmp(argv[1], "stop")) {
-        ft_on = false;
+        atomic_store_explicit(&g_frametrace_on, false, memory_order_relaxed);
         control_field_int(r, "frames", ft_n);
         return;
     }
     if (argc == 3 && !strcmp(argv[1], "dump")) {
-        ft_on = false;
+        atomic_store_explicit(&g_frametrace_on, false, memory_order_relaxed);
         FILE *f = fopen(argv[2], "w");
         if (!f) { control_fail(r, "frametrace: cannot write %s: %s", argv[2], strerror(errno)); return; }
         fprintf(f, "end_ms,frame_ms,builds,build_ms,build_waits,build_wait_ms,upload_mb,tex_mb,astc_ms,astc_mb,gpu_wait_ms,"
-                   "file_reads,file_mb,file_ms,valloc_ms,present_ms,faults,hard_faults,main_ms,render_ms,recorder_ms\n");
+                   "file_reads,file_mb,file_ms,valloc_ms,present_ms,faults,hard_faults,main_ms,render_ms,recorder_ms,"
+                   "rec_wait_ms,rec_present_ms\n");
         for (unsigned i = 0; i < ft_n; i++) {
             const FtRow *w = &ft_rows[i];
             const uint64_t *d = w->d;
-            fprintf(f, "%.3f,%.3f,%llu,%.3f,%llu,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%llu,%.3f,%.3f,%.3f,%.3f,%llu,%llu,%.3f,%.3f,%.3f\n",
+            fprintf(f, "%.3f,%.3f,%llu,%.3f,%llu,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%llu,%.3f,%.3f,%.3f,%.3f,%llu,%llu,%.3f,%.3f,%.3f,%.3f,%.3f\n",
                     w->end / 1e6,
                     w->ns / 1e6, (unsigned long long)d[PC_BUILDS], d[PC_BUILD_NS] / 1e6, (unsigned long long)d[PC_BUILD_WAITS],
                     d[PC_BUILD_WAIT_NS] / 1e6, d[PC_UPLOAD_BYTES] / 1048576.0, d[PC_TEX_BYTES] / 1048576.0, d[PC_ASTC_NS] / 1e6,
                     d[PC_ASTC_BYTES] / 1048576.0, d[PC_GPU_WAIT_NS] / 1e6, (unsigned long long)d[PC_FILE_READS],
                     d[PC_FILE_BYTES] / 1048576.0, d[PC_FILE_NS] / 1e6, d[PC_VALLOC_NS] / 1e6, d[PC_PRESENT_NS] / 1e6,
                     (unsigned long long)d[PC_COUNT], (unsigned long long)d[PC_COUNT + 1], d[PC_COUNT + 2] / 1e3,
-                    d[PC_COUNT + 3] / 1e3, d[PC_COUNT + 4] / 1e3);
+                    d[PC_COUNT + 3] / 1e3, d[PC_COUNT + 4] / 1e3, d[PC_REC_WAIT_NS] / 1e6, d[PC_REC_PRESENT_NS] / 1e6);
         }
         bool ok = fclose(f) == 0;
         if (!ok) { control_fail(r, "frametrace: writing %s failed", argv[2]); return; }
@@ -456,6 +469,28 @@ static void cmd_memstats(int argc, char **argv, ControlReply *r) {
         control_field_num(r, "sys_total_mb", ms.ullTotalPhys / MB);
         control_field_num(r, "sys_used_mb", (ms.ullTotalPhys - ms.ullAvailPhys) / MB);
     }
+#elif defined(__APPLE__)
+    // (no /proc: the task's resident size and its peak, and its physical footprint, Activity Monitor's "Memory", as
+    // private_mb; system memory in use as perfmon.c counts it: active, wired and compressed pages)
+    task_vm_info_data_t ti;
+    mach_msg_type_number_t tn = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&ti, &tn) == KERN_SUCCESS) {
+        control_field_num(r, "rss_mb", ti.resident_size / MB);
+        control_field_num(r, "rss_peak_mb", ti.resident_size_peak / MB);
+        control_field_num(r, "private_mb", ti.phys_footprint / MB);
+    }
+    static mach_port_t host;  // (one send right, kept: each mach_host_self() call adds a reference)
+    if (!host) host = mach_host_self();
+    uint64_t mem = 0;
+    size_t len = sizeof mem;
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t vn = HOST_VM_INFO64_COUNT;
+    if (!sysctlbyname("hw.memsize", &mem, &len, NULL, 0) && mem &&
+        host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &vn) == KERN_SUCCESS) {
+        uint64_t used = ((uint64_t)vm.active_count + vm.wire_count + vm.compressor_page_count) * (uint64_t)vm_kernel_page_size;
+        control_field_num(r, "sys_total_mb", mem / MB);
+        control_field_num(r, "sys_used_mb", used / MB);
+    }
 #else
     FILE *f = fopen("/proc/self/status", "r");
     char line[256];
@@ -516,6 +551,7 @@ void control_prof_init(void) {
         {"sample", "start <seconds> [interval_us] | status", "Sample guest stacks to build/samples.txt; show status", cmd_sample},
         {"vkprof", "[0|1|2]", "Vulkan timers (startup setting)", cmd_vkprof},
         {"gpuprof", "", "GPU time per pass of the next frame, to the log", cmd_gpuprof},
+        {"dumpframe", "", "Every pass of the next frame as build/pass_<frame>_NNN.png (as F9)", cmd_dumpframe},
         {"skipfs", "<hash>[,<hash>...] | off", "Skip draws of these fragment shaders (finding an effect's draws)", cmd_skipfs},
         {"threads", "", "CPU time so far of each game thread and the render threads (ms)", cmd_threads},
         {"prof", "[start | stop | toggle | status | report]", "Profiler capture (swprof.py reads the file)", cmd_prof},
