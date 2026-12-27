@@ -2,6 +2,7 @@
 input/
 extracted/
 extracted-*/
+/Savage Wind game files/
 generated/
 generated-*/
 # Nintendo fonts (users import their own; only the README ships)
@@ -13,15 +14,50 @@ generated-*/
 /splash.png
 # build output, caches, saves and settings
 build/
+# Alternative Makefile output directories (B=build-pgo, B=build-gen)
+/build-*/
+/dist/
+/savagewind
+*.o
+*.obj
+*.a
+*.exe
+*.dll
+*.dylib
+*.so
+*.pdb
+*.profraw
+*.dmp
+swgame.*.id
+swgame.*.rsp
+swgame.*.tmp
 # a Nix build's symlink (flake.nix); the lock file is tracked
 /result
 /result-*
 /profile/
 /cache/
+/*.log
+/problem-report-*.zip
+/screenshots/
 save/
+*.sav
 /save.lock
+/save-backups/
+/save-manual-history/
+/save-profiles/
+/save_profile.txt
+/save_profile.txt.tmp
 /savagewind.ini
 /launch-flags.txt
+/update-check.txt
+# Local mods and the ActorMgr sender's decks and names
+/mods/
+*.swmod
+/mods.txt
+/mods.txt.tmp
+/decks.json
+/actor-names.zh-CN.json
+/actor-names.scanned.json
 # the player's achievements: what each playthrough earned, and their own pictures and sound (docs/ACHIEVEMENTS.md)
 /achievements.txt
 /achievement-rewards.txt
@@ -31,7 +67,9 @@ save/
 # tools and Python environments (machine-specific)
 tools/venv/
 venv/
+/.venv/
 __pycache__/
+*.pyc
 .DS_Store
 # Savage Wind: never track console dumps, keys or decrypted/extracted game data
 *.keys
